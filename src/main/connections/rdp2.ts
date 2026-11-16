@@ -22,6 +22,45 @@ const KEEP_AWAKE_CHECK_MS = 30 * 1000
 /** keepAwake：注入的按键扫描码 —— 左 Ctrl（0x1D），按下即抬起，无副作用 */
 const KEEP_AWAKE_SCANCODE = 0x1d
 
+/**
+ * 首次连接前等待渲染进程上报真实容器尺寸的上限。
+ * 会话创建时尺寸还是默认 1280x720，若直接登录、随后又被 resize 杀掉重连，
+ * 服务端会连续收到两次登录（第一次还是被中途掐断的半开会话），进而返回
+ * "Remote Desktop Services is currently busy"。故首连先等真实尺寸。
+ */
+const INITIAL_SIZE_TIMEOUT_MS = 1500
+/**
+ * 两次 RDP 登录之间的最小间隔。RDS 在会话创建/注销未完成时再次登录会报
+ * "currently busy"，因此必须留出服务端清理会话的时间。
+ */
+const MIN_CONNECT_INTERVAL_MS = 2000
+/** 优雅关闭：请求 worker 内部断开 RDP 的等待上限，超时则强制 terminate */
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 1500
+/** 连接失败（服务端繁忙/传输层抖动）后的自动重试间隔 */
+const RETRY_DELAYS_MS = [2000, 5000, 10000]
+
+/** 重试没有意义的连接错误码（认证/权限/DNS/服务器模式不支持） */
+const NON_RETRYABLE_CONNECT_CODES = new Set<number>([
+  0x00020004, // ERRCONNECT_DNS_ERROR
+  0x00020005, // ERRCONNECT_DNS_NAME_NOT_FOUND
+  0x00020009, // ERRCONNECT_AUTHENTICATION_FAILED
+  0x0002000a, // ERRCONNECT_INSUFFICIENT_PRIVILEGES
+  0x0002000e // ERRCONNECT_SERVER_MODE_NOT_SUPPORTED
+])
+
+/** 可重试错误的文本特征（服务端繁忙 / 传输层抖动） */
+const RETRYABLE_MESSAGE_HINTS = ['busy', 'currently busy', 'temporarily', 'transport']
+
+/** 连接失败是否值得自动重试 */
+function isRetryableConnectError(message: string, code: number): boolean {
+  if (code && NON_RETRYABLE_CONNECT_CODES.has(code)) return false
+  const s = message.toLowerCase()
+  if (RETRYABLE_MESSAGE_HINTS.some((h) => s.includes(h))) return true
+  // POST_CONNECT_FAILED / CONNECT_TRANSPORT_FAILED：多为服务端中途丢弃连接
+  // （含 RDS 繁忙、旧会话尚未清理），延迟重试通常能成功
+  return code === 0x00020003 || code === 0x0002000d
+}
+
 /** utility process worker 脚本路径（打包用 extraResources，开发用源码目录） */
 function workerScriptPath(): string {
   const packed = path.join(process.resourcesPath, 'rdp-worker.cjs')
@@ -71,6 +110,18 @@ export class RDPSession2 implements BaseSession {
   /** keepAwake：空闲检查定时器 */
   private keepAwakeTimer: NodeJS.Timeout | null = null
 
+  /** 首次连接是否已发起（首连需先等渲染进程上报真实尺寸） */
+  private firstConnectDone = false
+  /** 正在等待渲染进程上报首次尺寸 */
+  private initialPending = false
+  private initialTimer: NodeJS.Timeout | null = null
+  private initialResolve: (() => void) | null = null
+  /** 上一次发起登录的时间（用于保证两次登录的最小间隔） */
+  private lastConnectAt = 0
+  /** 连接失败自动重试计数 */
+  private retryAttempt = 0
+  private retryTimer: NodeJS.Timeout | null = null
+
   constructor(sessionId: string, profile: ConnectionProfile, send: SendFn) {
     this.sessionId = sessionId
     this.profile = profile
@@ -82,33 +133,30 @@ export class RDPSession2 implements BaseSession {
     if (width <= 0 || height <= 0) return
     const w = Math.round(width)
     const h = Math.round(height)
-    // 尺寸未变：跳过（避免 ResizeObserver 重复上报导致反复 kill + 重连）
-    if (w === this.size.width && h === this.size.height) return
+    const same = w === this.size.width && h === this.size.height
     this.size = { width: w, height: h }
+    // 首次登录还没发起：放行首连（即使尺寸恰好等于默认值也要放行，否则
+    // 下面的"尺寸未变"分支会提前 return，首连要白等到超时）。这样首连就用
+    // 真实容器尺寸，不会出现"先按 1280x720 登录 → 被 resize 杀掉 → 再登录
+    // 一次"，后者会在服务端留下半开会话并触发 RDS "currently busy"。
+    if (this.initialPending) {
+      this.initialResolve?.()
+      return
+    }
+    // 尺寸未变：跳过（避免 ResizeObserver 重复上报导致反复 kill + 重连）
+    if (same) return
+    if (this.disposed) return // 已关闭：不重连
+    if (this.resizing) return // 已有 resize 在等待退出/连接：仅更新 size（防并发）
     const old = this.child
     this.child = null // 先断开引用，旧 worker exit 不误报状态
-    if (this.resizing) return // 已有 resize 在等待退出/连接：仅更新 size（防并发）
-    if (this.disposed) return // 已关闭：不重连
     if (old) {
-      // 有活动 worker：等其真正退出再连接，避免新旧 worker 帧重叠导致画面错乱
+      // 有活动 worker：先请求 worker 内部走 FreeRDP 正常断开（服务端看到的是
+      // 正常注销而非 TCP 重置，会话不会残留在"正在注销"状态），等其真正退出
+      // 再连接，避免新旧 worker 帧重叠导致画面错乱
       this.resizing = true
       this.setStatus('connecting', '调整分辨率…')
       try {
-        await new Promise<void>((resolve) => {
-          let done = false
-          const finish = (): void => {
-            if (done) return
-            done = true
-            resolve()
-          }
-          old.once('exit', finish)
-          try {
-            old.kill()
-          } catch {
-            finish()
-          }
-          setTimeout(finish, 2000) // 兜底：2s 后强制继续
-        })
+        await this.stopWorker(old)
       } finally {
         this.resizing = false
       }
@@ -121,12 +169,126 @@ export class RDPSession2 implements BaseSession {
     })
   }
 
+  /**
+   * 让 worker 优雅退出：先请求其内部断开 RDP，超时再强制 terminate。
+   * 直接 kill 会让服务端看到 TCP 重置、会话停留在"正在注销"，紧接着的
+   * 登录就会返回 "Remote Desktop Services is currently busy"。
+   */
+  private async stopWorker(worker: UtilityProcess): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      worker.once('exit', finish)
+      try {
+        worker.postMessage({ cmd: 'shutdown' })
+      } catch {
+        finish()
+        return
+      }
+      setTimeout(() => {
+        try {
+          worker.kill()
+        } catch {
+          /* ignore */
+        }
+        finish()
+      }, GRACEFUL_SHUTDOWN_TIMEOUT_MS)
+    })
+  }
+
+  /**
+   * 首次连接前等待渲染进程上报真实容器尺寸：
+   * 收到 resize 立即返回，超时（如渲染进程未挂载）则用当前尺寸兜底。
+   */
+  private waitInitialSize(): Promise<void> {
+    this.initialPending = true
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        this.initialPending = false
+        this.initialResolve = null
+        if (this.initialTimer) {
+          clearTimeout(this.initialTimer)
+          this.initialTimer = null
+        }
+        resolve()
+      }
+      this.initialResolve = done
+      this.initialTimer = setTimeout(done, INITIAL_SIZE_TIMEOUT_MS)
+    })
+  }
+
+  /** 保证两次登录之间有最小间隔（给服务端时间清理上一条会话） */
+  private waitMinConnectInterval(): Promise<void> {
+    const wait = MIN_CONNECT_INTERVAL_MS - (Date.now() - this.lastConnectAt)
+    if (!this.lastConnectAt || wait <= 0) return Promise.resolve()
+    return new Promise<void>((resolve) => setTimeout(resolve, wait))
+  }
+
+  /** 连接失败后按退避策略自动重试（仅限服务端繁忙/传输层类错误） */
+  private maybeScheduleRetry(message: string, code: number): void {
+    if (this.disposed || this.retryTimer) return
+    if (!isRetryableConnectError(message, code) || this.retryAttempt >= RETRY_DELAYS_MS.length) {
+      this.retryAttempt = 0
+      return
+    }
+    const delayMs = RETRY_DELAYS_MS[this.retryAttempt]
+    this.retryAttempt++
+    this.setStatus(
+      'connecting',
+      `服务端繁忙，${Math.round(delayMs / 1000)} 秒后自动重试（${this.retryAttempt}/${RETRY_DELAYS_MS.length}）`
+    )
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      void (async () => {
+        if (this.disposed) return
+        // 连接失败的 worker 进程仍存活（仅 RDP 连接失败，进程本身没退出），
+        // 必须先停掉，否则 startWorker() 会因 this.child 非空直接返回，
+        // 重试等于空转。
+        const old = this.child
+        this.child = null
+        if (old) await this.stopWorker(old)
+        if (this.disposed) return
+        await this.connect().catch(() => {
+          /* 状态已通过事件上报 */
+        })
+      })()
+    }, delayMs)
+  }
+
   async connect(): Promise<void> {
+    if (this.disposed) return
     const cfg = this.profile.rdp
     if (!cfg) {
       this.setStatus('error', '缺少 RDP 配置')
       throw new Error('缺少 RDP 配置')
     }
+    // 首次连接先等渲染进程上报真实容器尺寸，避免"按默认尺寸登录一次 →
+    // 被 resize 杀掉 → 再登录一次"的连续两次登录（触发 RDS currently busy）
+    if (!this.firstConnectDone) {
+      this.firstConnectDone = true
+      await this.waitInitialSize()
+      if (this.disposed) return
+    }
+    await this.startWorker()
+  }
+
+  /** fork worker 并建立连接（此时尺寸已确定） */
+  private async startWorker(): Promise<void> {
+    if (this.disposed || this.child) return
+    const cfg = this.profile.rdp
+    if (!cfg) return
+    // 与上一次登录保持最小间隔：RDS 在会话创建/注销未完成时再次登录会报
+    // "Remote Desktop Services is currently busy"
+    await this.waitMinConnectInterval()
+    if (this.disposed || this.child) return
+    this.lastConnectAt = Date.now()
     const width = this.size.width
     const height = this.size.height
     const wp = workerScriptPath()
@@ -241,14 +403,21 @@ export class RDPSession2 implements BaseSession {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.initialResolve?.()
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer)
+      this.initialTimer = null
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     this.stopKeepAwake()
     this.setStatus('disconnected')
-    try {
-      this.child?.kill()
-    } catch {
-      /* ignore */
-    }
+    const child = this.child
     this.child = null
+    // 优雅断开：让服务端看到正常注销，避免会话残留导致下次打开报繁忙
+    if (child) await this.stopWorker(child)
   }
 
   /** keepAwake：开启防锁定 —— 周期检查空闲，超阈值注入一次左 Ctrl 按下/抬起
@@ -288,12 +457,30 @@ export class RDPSession2 implements BaseSession {
     switch (msg.type) {
       case 'status':
         if (p === 'connecting') this.setStatus('connecting', '正在连接…')
-        else if (p === 'connected') this.setStatus('connected', '已连接')
-        else if (p === 'disconnected') this.setStatus('disconnected', '已断开')
+          if (this.retryTimer) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = null
+          }
+          this.setStatus('connected', '已连接')
+        } else if (p === 'disconnected') this.setStatus('disconnected', '已断开')
         break
-      case 'error':
-        this.setStatus('error', typeof p === 'string' ? p : 'RDP 错误')
+      case 'error': {
+        // 原生层会附带 freerdp 错误码（字符串形式为旧版 addon 的兼容路径）
+        const obj =
+          typeof p === 'object' && p !== null
+            ? (p as { message?: string; code?: number })
+            : null
+        const message =
+          obj && typeof obj.message === 'string'
+            ? obj.message
+            : typeof p === 'string'
+              ? p
+              : 'RDP 错误'
+        const code = obj ? Number(obj.code) || 0 : 0
+        this.setStatus('error', message)
+        this.maybeScheduleRetry(message, code)
         break
+      }
       case 'frame': {
         const f = p as { x?: number; y?: number; width?: number; height?: number; data?: Buffer }
         if (f && f.data) {

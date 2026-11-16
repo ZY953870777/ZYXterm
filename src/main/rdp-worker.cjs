@@ -6,9 +6,12 @@
 //
 // 消息协议（与主进程 RDPSession2 约定）：
 //   主进程 → worker: { cmd: 'init', config } | { cmd: 'input', input }
+//                     | { cmd: 'shutdown' }
 //   worker → 主进程: { type, payload }
 //     type: 'status' | 'error' | 'frame' | 'resize'
 //     frame payload: { x, y, width, height, data(Buffer RGBA) }
+//     error payload: 字符串，或 { message, code }（含 FreeRDP 错误码，
+//       供主进程判定是否值得自动重试）
 'use strict'
 
 const path = require('node:path')
@@ -17,6 +20,10 @@ const os = require('node:os')
 
 // 崩溃诊断日志：写入临时目录文件，崩溃后可供分析（无需重编 addon，仅需重新打包）
 const LOG_PATH = path.join(os.tmpdir(), 'zyxterm-rdp-worker.log')
+
+// 主进程请求优雅断开后置 true：RDP 会话真正断开时退出本进程，
+// 使主进程收到 exit 事件（避免长时间占用已无用的 utility 进程）。
+let shuttingDown = false
 function log(msg) {
   try {
     fs.appendFileSync(LOG_PATH, new Date().toISOString() + ' ' + msg + '\n')
@@ -227,6 +234,11 @@ function start(config) {
         else
           log('event ' + type + ' ' + (typeof payload === 'string' ? payload : JSON.stringify(payload)))
         send(type, payload)
+        // 优雅关闭流程：后台线程已完成 freerdp_disconnect → 退出进程
+        if (shuttingDown && type === 'status' && payload === 'disconnected') {
+          log('graceful shutdown done')
+          setTimeout(() => process.exit(0), 0)
+        }
       }
     )
     log('RdpSession created')
@@ -245,6 +257,31 @@ process.parentPort.on('message', (e) => {
   if (!msg || typeof msg !== 'object') return
   if (msg.cmd === 'init') {
     start(msg.config || {})
+  } else if (msg.cmd === 'shutdown') {
+    // 优雅断开：请求后台线程走 FreeRDP 正常 disconnect，服务端看到的是正常
+    // 会话注销而非 TCP 重置。直接 kill 会让会话停留在"正在注销"，随后再次
+    // 登录会返回 "Remote Desktop Services is currently busy"。
+    // 注意必须用 requestDisconnect（非阻塞）：disconnect() 内部 join 工作线程，
+    // 而工作线程退出时会 BlockingCall 投递 status，两者互相等待会死锁。
+    if (session) {
+      log('shutdown requested')
+      shuttingDown = true
+      try {
+        if (typeof session.requestDisconnect === 'function') session.requestDisconnect()
+        else session.disconnect()
+      } catch (err) {
+        log('disconnect error: ' + (err && err.message ? err.message : err))
+      }
+      // 兜底：若后台线程已不在运行（连接失败/尚未连上，不会再有
+      // "disconnected" 事件），上面的完成回调不会触发，这里主动退出，
+      // 避免把重试/重连拖到主进程的超时。
+      setTimeout(() => {
+        log('shutdown timeout fallback, exiting')
+        process.exit(0)
+      }, 1200)
+    } else {
+      process.exit(0)
+    }
   } else if (msg.cmd === 'input' && session) {
     const i = msg.input || {}
     try {

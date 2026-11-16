@@ -57,6 +57,20 @@ const CODE_TO_SCAN: Record<string, number> = {
   ContextMenu: KBD_EXTENDED | 0x5d
 }
 
+// 修饰键扫描码（含扩展键）。RDP 服务端的键盘状态是有记忆的：只有"按下"没有
+// "抬起"时，该键会在登录会话内一直保持按下，且断开重连不会清除（只有登出/
+// 登录才重置）。典型故障：本地按 Win 键时被系统抢占（开始菜单/窗口切换），
+// Electron 收不到 keyup → 远端 Win 一直按住 → 之后按 1/2 变成 Win+1/Win+2
+// （打开 Server Manager / PowerShell 等任务栏固定项）。
+// 故连接建立后统一补发一次抬起，清除上次连接残留的卡键状态。
+const MODIFIER_SCANS: number[] = [
+  0x1d, KBD_EXTENDED | 0x1d, // Ctrl 左/右
+  0x2a, 0x36, // Shift 左/右
+  0x38, KBD_EXTENDED | 0x38, // Alt 左/右
+  KBD_EXTENDED | 0x5b, KBD_EXTENDED | 0x5c // Win 左/右
+]
+const MODIFIER_SET = new Set(MODIFIER_SCANS)
+
 /**
  * RDP 视图（FreeRDP 嵌入式方案）
  *
@@ -83,6 +97,50 @@ export default function RDPView2({ tab }: Props) {
   const cursorCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const lastCursorRectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null)
   const mousePosRef = useRef<{ x: number; y: number } | null>(null)
+
+  // 已发给远端"按下"、但尚未发送"抬起"的按键（scancode，含扩展标记）。
+  // 用于失焦/隐藏/卸载/断线时收尾，避免远端修饰键卡住（见 MODIFIER_SCANS 注释）。
+  const heldKeysRef = useRef<Set<number>>(new Set())
+
+  /** 发送 RDP 按键事件并维护本地按下状态 */
+  const sendKey = (scancode: number, pressed: boolean): void => {
+    if (pressed) heldKeysRef.current.add(scancode)
+    else heldKeysRef.current.delete(scancode)
+    window.api.rdpInput(tab.sessionId, { type: 'key', scancode, pressed })
+  }
+
+  /**
+   * 释放所有本地记录为"按下"的键（可附加额外按键，如修饰键全集）。
+   * 浏览器在窗口失焦后不再派发 keyup，必须在这些时机主动补发抬起。
+   */
+  const releaseHeldKeys = (extra?: number[]): void => {
+    const codes = new Set<number>(heldKeysRef.current)
+    heldKeysRef.current.clear()
+    if (extra) for (const c of extra) codes.add(c)
+    for (const c of codes) {
+      window.api.rdpInput(tab.sessionId, { type: 'key', scancode: c, pressed: false })
+    }
+  }
+
+  /**
+   * 用浏览器自身的修饰键状态校正远端：本地记录为按下、但事件表明实际已松开
+   * （keyup 被系统吞掉 / 失焦后未收到）时补发抬起，防止远端修饰键卡住。
+   * 仅做"释放"方向的校正，不主动补发按下，避免引入非用户预期的输入。
+   */
+  const syncModifiers = (e: React.KeyboardEvent<HTMLCanvasElement>): void => {
+    const groups: Array<[string, number[]]> = [
+      ['Control', [0x1d, KBD_EXTENDED | 0x1d]],
+      ['Shift', [0x2a, 0x36]],
+      ['Alt', [0x38, KBD_EXTENDED | 0x38]],
+      ['Meta', [KBD_EXTENDED | 0x5b, KBD_EXTENDED | 0x5c]]
+    ]
+    for (const [name, scans] of groups) {
+      if (e.getModifierState(name)) continue
+      for (const s of scans) {
+        if (heldKeysRef.current.has(s)) sendKey(s, false)
+      }
+    }
+  }
 
   // 用远程缓冲恢复（擦除）上一次绘制的光标区域（clamp 到画布范围，避免越界残留）
   const restoreCursorRect = (): void => {
@@ -148,6 +206,16 @@ export default function RDPView2({ tab }: Props) {
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctxRef.current = ctx
+
+    // 窗口失焦 / 页面隐藏时浏览器不会再派发 keyup → 主动释放已按下的键。
+    // 若不处理，远端会认为这些键（尤其 Win）仍是按下的（如按 Win 打开本地
+    // 开始菜单后再点回 RDP 画面，Win 就永久卡在远端）。
+    const onWindowBlur = (): void => releaseHeldKeys()
+    const onVisibilityChange = (): void => {
+      if (document.hidden) releaseHeldKeys()
+    }
+    window.addEventListener('blur', onWindowBlur)
+    document.addEventListener('visibilitychange', onVisibilityChange)
 
     // 初始化全屏缓冲（含尺寸变化）
     const ensureBuffer = (w: number, h: number): void => {
@@ -294,9 +362,24 @@ export default function RDPView2({ tab }: Props) {
       ro.disconnect()
       window.clearTimeout(resizeTimer)
       if (rafId) window.cancelAnimationFrame(rafId)
+      window.removeEventListener('blur', onWindowBlur)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      // 卸载（切标签/关闭标签）时释放仍按下的键，避免远端卡键
+      releaseHeldKeys()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.sessionId])
+
+  // 连接状态变化：连上后清除上一次连接/会话残留的按下状态（worker 被 resize
+  // 杀掉重连、或窗口失焦丢失 keyup 都会留下卡住的修饰键）；断线后清空本地记录。
+  useEffect(() => {
+    if (tab.status === 'connected') {
+      releaseHeldKeys(MODIFIER_SCANS)
+    } else if (tab.status === 'disconnected' || tab.status === 'error') {
+      heldKeysRef.current.clear()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab.status, tab.sessionId])
 
   // canvas CSS 坐标 → 逻辑像素（防御空尺寸/越界）
   const toLogical = (e: React.MouseEvent): { x: number; y: number } => {
@@ -379,18 +462,23 @@ export default function RDPView2({ tab }: Props) {
         }}
         onKeyDown={(e) => {
           const scan = CODE_TO_SCAN[e.code]
-          if (scan !== undefined) {
-            e.preventDefault()
-            window.api.rdpInput(tab.sessionId, { type: 'key', scancode: scan, pressed: true })
-          }
+          if (scan === undefined) return
+          e.preventDefault()
+          // 先校正修饰键状态（修复 Win 等键 keyup 丢失导致的远端卡键）
+          if (!e.repeat) syncModifiers(e)
+          // Chromium 会为按住的修饰键重复派发 keydown，重复的"按下"对远端
+          // 状态机无意义（且 Win 重复按下会反复弹开始菜单），直接忽略
+          if (e.repeat && MODIFIER_SET.has(scan)) return
+          sendKey(scan, true)
         }}
         onKeyUp={(e) => {
           const scan = CODE_TO_SCAN[e.code]
-          if (scan !== undefined) {
-            e.preventDefault()
-            window.api.rdpInput(tab.sessionId, { type: 'key', scancode: scan, pressed: false })
-          }
+          if (scan === undefined) return
+          e.preventDefault()
+          sendKey(scan, false)
         }}
+        // 焦点移出画布（例如点其他面板/标签）后收不到 keyup → 主动释放
+        onBlur={() => releaseHeldKeys()}
       />
       {tab.status === 'connecting' && <div className="rdp-msg">正在连接…</div>}
       {tab.status === 'error' && <div className="rdp-msg">{tab.message ?? '连接失败'}</div>}

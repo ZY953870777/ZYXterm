@@ -372,6 +372,33 @@ static BOOL post_connect(freerdp* instance) {
 
 static void post_disconnect(freerdp* instance) { (void)instance; }
 
+// 连接建立后清除修饰键残留的"按下"状态。
+// RDP 服务端键盘状态按登录会话保存：若某键只发了按下、没发抬起（例如本地按
+// Win 键时被系统抢占焦点，Electron 收不到 keyup；或 worker 被 resize 杀掉重连
+// 时把按下事件留在了会话里），远端会一直认为该键按住 —— 之后按 1/2 就变成
+// Win+1 / Win+2（打开 Server Manager / PowerShell 等任务栏固定项），且断开
+// 重连不会恢复（只有登出/登录才重置）。故每次连接成功后主动补发一次抬起。
+static void release_modifier_keys(SessionData* data) {
+  if (!data || !data->instance || !data->instance->context) return;
+  rdpInput* input = data->instance->context->input;
+  if (!input) return;
+  // {keyboard flags, scancode}
+  static const UINT32 mods[][2] = {
+      {0, 0x1d},                        // Left Ctrl
+      {KBD_FLAGS_EXTENDED, 0x1d},       // Right Ctrl
+      {0, 0x2a},                        // Left Shift
+      {0, 0x36},                        // Right Shift
+      {KBD_FLAGS_EXTENDED, 0x38},       // Right Alt
+      {0, 0x38},                        // Left Alt
+      {KBD_FLAGS_EXTENDED, 0x5b},       // Left Win
+      {KBD_FLAGS_EXTENDED, 0x5c},       // Right Win
+  };
+  for (const auto& m : mods) {
+    freerdp_input_send_keyboard_event(input, (UINT16)(KBD_FLAGS_RELEASE | m[0]),
+                                      (UINT16)m[1]);
+  }
+}
+
 // ---------- 工作线程 ----------
 
 // FreeRDP 连接错误码：ERRCONNECT_CONNECT_TRANSPORT_FAILED = 0x0002000D。
@@ -488,11 +515,23 @@ static void worker_main(std::shared_ptr<SessionData> data) {
       msg += ": ";
       msg += estr;
     }
-    emit(data.get(), "error", msg);
+    // 附带错误码：JS 侧据错误码判定是否值得自动重试（如服务端繁忙/传输层
+    // 抖动可重试，认证失败/权限不足则不该重试）
+    std::string m = msg;
+    if (data->tsfn) {
+      data->tsfn.BlockingCall([m, code](Napi::Env env, Napi::Function fn) {
+        auto obj = Napi::Object::New(env);
+        obj.Set("message", m);
+        obj.Set("code", static_cast<double>(code));
+        fn.Call({Napi::String::New(env, "error"), obj});
+      });
+    }
     return;
   }
 
   data->connected = true;
+  // 先清掉上一条连接/登录会话可能残留的修饰键按下状态，再通知 UI 已连接
+  release_modifier_keys(data.get());
   emit(data.get(), "status", "connected");
 
   // 事件循环：等待 FreeRDP 事件句柄并处理；周期性投递累积脏矩形
@@ -527,6 +566,10 @@ class RdpSession : public Napi::ObjectWrap<RdpSession> {
         {
             InstanceMethod("connect", &RdpSession::Connect),
             InstanceMethod("disconnect", &RdpSession::Disconnect),
+            // 非阻塞断开：只置标志并中止连接，不 join 工作线程。
+            // JS 线程若 join，会与工作线程尾部 emit("disconnected") 的
+            // BlockingCall 互相等待（BlockingCall 需 JS 线程执行回调）→ 死锁。
+            InstanceMethod("requestDisconnect", &RdpSession::RequestDisconnect),
             InstanceMethod("sendMouse", &RdpSession::SendMouse),
             InstanceMethod("sendExtendedMouse", &RdpSession::SendExtendedMouse),
             InstanceMethod("sendKey", &RdpSession::SendKey),
@@ -565,6 +608,20 @@ class RdpSession : public Napi::ObjectWrap<RdpSession> {
 
   Napi::Value Disconnect(const Napi::CallbackInfo& info) {
     Stop();
+    return info.Env().Undefined();
+  }
+
+  // 请求后台线程优雅断开（非阻塞，可在 JS 线程安全调用）：
+  // 置 running=false 并 abort 连接，工作线程随即退出事件循环、走
+  // freerdp_disconnect 正常注销，再由 JS 侧收尾/退出进程。
+  // 这样服务端看到的是正常会话注销，而不是被 kill 掉的 TCP 重置
+  // （后者会让 RDS 会话停留在"正在注销"，紧接着的登录返回
+  //  "Remote Desktop Services is currently busy"）。
+  Napi::Value RequestDisconnect(const Napi::CallbackInfo& info) {
+    data_->running = false;
+    if (data_->instance && data_->instance->context) {
+      freerdp_abort_connect_context(data_->instance->context);
+    }
     return info.Env().Undefined();
   }
 

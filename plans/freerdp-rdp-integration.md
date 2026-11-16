@@ -229,7 +229,65 @@ flowchart LR
 若 N-API addon 因工具链/时间受阻，可用 **koffi**（FFI，预编译二进制、无需 C++ 编译）
 在主进程调用同样的 FreeRDP 函数，接口层保持一致，便于切换。
 
-## 9. 待办（供 Code 模式执行）
+## 9. 已修复：RDP 修饰键卡住（Win+1 打开 Server Manager）
+
+**现象**：连接 RDP 后按 `1` 打开 Server Manager、按 `2` 打开 PowerShell；远程账号
+登出再登录后恢复正常。
+
+**根因**：远端表现等同于收到 `Win+1` / `Win+2`，即 **Win 键在远端被一直认为按住**。
+
+1. `RDPView2` 的键盘注入是纯「keydown→按下、keyup→抬起」，无按键状态跟踪；
+2. 本地按 Win（Super）时被系统抢占（弹出开始菜单/窗口失焦），Electron **收不到
+   keyup** → 只发出了 Win 按下，没有抬起；
+3. RDP 服务端键盘状态按**登录会话**保存：卡住的按键在断开/重连（resize 会 kill
+   worker 再连）后依然存在，**只有登出/登录才重置** —— 与用户观察完全一致。
+
+**修复（三层）**：
+
+| 层 | 位置 | 措施 |
+|---|---|---|
+| 渲染进程状态跟踪 | [`RDPView2.tsx`](../src/renderer/src/components/RDPView2.tsx) `heldKeysRef` | 记录已发「按下」未发「抬起」的键；失焦 / 页面隐藏 / 画布 blur / 卸载时统一补发抬起 |
+| 渲染进程自愈 | `syncModifiers()` | 每次 keydown 用 `getModifierState()` 校正：本地记着按下但实际已松开 → 补发抬起；重复 keydown 对修饰键去重 |
+| 原生层兜底 | [`rdp_session.cc`](../native/freerdp/src/rdp_session.cc) `release_modifier_keys()` | 每次连接成功（`status: connected` 之前）直接注入 Ctrl/Shift/Alt/Win 全部抬起，清掉上次连接残留 |
+
+**回归结论**：卡键不再跨连接残留，无需再靠登出/登录恢复。
+
+## 10. 已修复：连接时 "Remote Desktop Services is currently busy"
+
+**现象**：连接 RDP 时经常失败并提示 *Remote Desktop Services is currently busy.
+Please try again in a few minutes.*，重试几次才成功；其他 RDP 客户端没有此问题。
+
+**根因**：每次打开会话都会**连续发起两次登录**，且第一次是被粗暴掐断的半开会话。
+
+1. [`manager.create()`](../src/main/connections/manager.ts) 构造 `RDPSession2` 后**立即**
+   `connect()`，此时尺寸还是默认 `1280x720`；
+2. [`RDPView2`](../src/renderer/src/components/RDPView2.tsx) 挂载后测得真实容器尺寸，
+   debounce 约 300–700ms 调 `rdpSetSize`；
+3. [`resize()`](../src/main/connections/rdp2.ts) 发现尺寸不同 → **直接 `kill()` worker**
+   → 重新连接。
+
+RDS 需要在会话创建/注销完成前拒绝新的登录请求。第一次登录在握手/认证途中被 TCP
+掐断，会话处于"正在注销"的过渡状态，紧接着的第二次登录就返回 `currently busy`。
+其他客户端只登录一次、且正常断开，所以不会触发。
+
+**修复**：
+
+| 措施 | 位置 | 说明 |
+|---|---|---|
+| 首连前等真实尺寸 | `waitInitialSize()` | 最多等 1.5s 或收到首个 `rdpSetSize`，首连直接用容器尺寸，**消除第二次登录** |
+| 优雅断开 | `stopWorker()` + worker `shutdown` 命令 + addon `requestDisconnect()` | 先让 FreeRDP `freerdp_disconnect` 正常注销再退出进程，服务端看到的是正常注销而非 TCP 重置 |
+| 登录最小间隔 | `waitMinConnectInterval()`（2s） | 给服务端留出清理上一条会话的时间 |
+| 自动重试退避 | `maybeScheduleRetry()`（2s/5s/10s） | 仅对「服务端繁忙 / 传输层」类错误重试；认证失败、权限不足、DNS 错误不重试 |
+
+**关键实现细节**：`requestDisconnect()` 是**非阻塞**的。若在 JS 线程调用会 join 工作线程
+的 `disconnect()`，会与工作线程退出时 `emit("disconnected")` 的 `BlockingCall` 互相
+等待 → **死锁**。故仅置 `running=false` + `freerdp_abort_connect_context`，由工作线程
+自行收尾。
+
+**配套改动**：addon 的 `error` 事件现在携带 FreeRDP 错误码
+（`{ message, code }`），主进程据此区分可重试/不可重试错误。
+
+## 11. 待办（供 Code 模式执行）
 
 - [ ] 确认 dll 版本与头文件来源（用户提供）
 - [ ] 搭建 native/freerdp addon 骨架（binding.gyp + node-addon-api + 动态加载）
