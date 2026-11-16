@@ -457,6 +457,9 @@ export class RDPSession2 implements BaseSession {
     switch (msg.type) {
       case 'status':
         if (p === 'connecting') this.setStatus('connecting', '正在连接…')
+        else if (p === 'connected') {
+          // 连接成功：清空重试状态
+          this.retryAttempt = 0
           if (this.retryTimer) {
             clearTimeout(this.retryTimer)
             this.retryTimer = null

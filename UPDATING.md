@@ -12,7 +12,7 @@
 
 ## 方式 A（推荐）：GitHub Actions 自动编译并发布
 
-`.github/workflows/release.yml` 自动完成 **Windows + Linux** 双平台发布（两个 job 并行，上传到同一 Release）：
+`.github/workflows/release.yml` 自动完成 **Windows + Linux + macOS** 发布（各平台 job 并行，上传到同一 Release）：
 
 **Windows（windows-2022）**
 1. 编译 FreeRDP 3.30（MSVC + vcpkg）
@@ -27,6 +27,16 @@
 2. 编译 freerdp N-API addon（Linux），随包分发 `libfreerdp3.so.3`/`libwinpr3.so.3`（rpath 加载）
 3. `electron-builder --linux --publish always`：打包 **AppImage + deb**，上传 `latest-linux.yml` + 安装包
 
+**macOS（macos-latest，Apple Silicon）**
+1. Homebrew 安装 FreeRDP3 并编译 arm64 addon（best-effort，失败则不打包 RDP）
+2. 随包分发 `libfreerdp3`/`libwinpr3`/OpenSSL dylib（`@loader_path` 加载）
+3. `electron-builder --mac --arm64 --publish always`：打包 **未签名 dmg**
+
+> macOS job 设了 `continue-on-error: true`：未配置 Apple 证书，且私有仓库的
+> macOS 计费额度/组织策略可能导致该 runner 起不来（报
+> `The configuration '…' is not supported`）。此时 Windows/Linux 产物照常发布，
+> 不会让整个 Release 失败。mac 上自动更新依赖签名，故请手动安装。
+
 ### 发布步骤
 
 1. **改版本号**：编辑 `package.json` 的 `version`（如 `0.1.1`），提交并推送。
@@ -35,8 +45,8 @@
    git tag v0.1.1
    git push origin v0.1.1
    ```
-   （或在 GitHub 网页 Actions → **Release Windows + Linux x64** → **Run workflow** 手动触发。）
-3. 等 workflow 跑完（约 20-40 分钟），GitHub 仓库 **Releases** 页会自动出现 `v0.1.1`，含 Windows 与 Linux 产物及各自的 `latest*.yml`。
+   （或在 GitHub 网页 Actions → **Release Windows + Linux + macOS** → **Run workflow** 手动触发。）
+3. 等 workflow 跑完（约 20-40 分钟），GitHub 仓库 **Releases** 页会自动出现 `v0.1.1`，含 Windows、Linux（及可用时的 macOS）产物与各自的 `latest*.yml`。
 4. 旧版本客户端启动后会自动检测到更新（electron-updater 按平台读取 `latest.yml` / `latest-linux.yml`）。
 
 > 说明：Release 由 `GITHUB_TOKEN`（`permissions: contents: write`）创建，公开/私有仓库均可用，无需额外配置 PAT。编译与打包全部在 GitHub 完成，**无需本地 Docker 打包**。

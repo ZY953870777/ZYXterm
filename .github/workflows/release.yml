@@ -1,4 +1,4 @@
-name: Release Windows + Linux + macOS x64
+name: Release Windows + Linux + macOS
 
 # 让 GitHub 自行完成：编译 FreeRDP + addon → 打包安装包 → 创建/更新 GitHub
 # Release 并上传 latest*.yml + 安装包（electron-updater 自动更新用）。
@@ -314,13 +314,22 @@ jobs:
           path: dist/*.AppImage
 
   # ============================================================
-  # macOS arm64（Apple Silicon，macos-14）：未签名 dmg。
+  # macOS（Apple Silicon）：未签名 dmg。
   # RDP(FreeRDP addon) 为 best-effort：brew 装 freerdp + node-gyp 编 arm64
   # addon，并把 freerdp3/winpr3/openssl dylib 随包（@loader_path）。任一步
   # 失败不会阻断，自动退回“无 RDP”版本（应用对缺失 addon 已优雅降级）。
+  #
+  # runner 说明：
+  # - 用 macos-latest 而非固定 macos-14。固定版本标签会解析成内部配置名
+  #   （如 macos-14-arm64-us-default），在部分账户/区域/私有仓库不受支持，
+  #   报 "The configuration '…' is not supported"。
+  # - macOS 是可选产物：私有仓库 macOS 计费额度用尽或组织策略限制时该 job
+  #   会直接起不来。故设 continue-on-error，保证 Windows/Linux 产物照常发布，
+  #   不会因 macOS 不可用而让整个 Release 失败。
   # ============================================================
   release-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
+    continue-on-error: true
     permissions:
       contents: write
     env:
@@ -442,3 +451,4 @@ jobs:
         with:
           name: zyxterm-macos
           path: dist/*.dmg
+          if-no-files-found: warn
