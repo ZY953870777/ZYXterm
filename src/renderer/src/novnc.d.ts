@@ -28,6 +28,12 @@ declare module '@novnc/novnc' {
     )
     /** 是否在本地缩放画面以适配容器（novnc 1.7+ 的属性名） */
     scaleViewport: boolean
+    /** 是否请求远端动态调整桌面分辨率（SetDesktopSize，需服务器支持） */
+    resizeSession: boolean
+    /** JPEG 画质 0-9（仅对支持 Tight/JPEG 的服务器生效） */
+    qualityLevel: number
+    /** 压缩级别 0-9（无损，仅影响带宽/CPU） */
+    compressionLevel: number
     viewOnly: boolean
     /** 向服务器发送剪贴板文本（客户端 → 服务器） */
     clipboardPasteFrom(text: string): void

@@ -74,26 +74,55 @@ export default function VNCView({ tab }: Props) {
     if (!screen) return
 
     const cfg = tab.profile.vnc!
+
+    // 缩放方式（参考 TigerVNC）：
+    // - fill: 先请求远端动态调整分辨率匹配窗口，远端不支持时由 applyScale 拉伸兜底
+    // - stretch: 只做本地拉伸，不碰远端分辨率
+    const scaleMode: VNCScaleMode =
+      cfg.scaleMode ?? (cfg.scaleView ? 'fill' : 'none')
+    const wantRemoteResize = scaleMode === 'fill'
+
     const rfb = new RFB(screen, endpoint, {
       credentials: cfg.password ? { password: cfg.password } : {},
-      shared: true,
-      viewOnly: cfg.viewOnly,
-      // 画质：JPEG 质量（0-9，9 最高）。仅在服务器使用 Tight 编码并支持 JPEG 时生效；
-      // 若服务器只支持 Hextile/Raw/ZRLE 等编码，画质设置无效（VNC 协议限制）
-      qualityLevel: cfg.quality ?? 6,
-      // 压缩级别单独固定为 novnc 默认 2（与画质无关，避免过高压缩导致画面发糊）
-      compressionLevel: 2
+      shared: true
     })
     rfbRef.current = rfb
+
+    // 注意：noVNC 1.7 的构造函数只识别 credentials/shared 等少量选项，
+    // 画质、压缩、只读、动态分辨率必须通过属性设置，否则不会生效。
+    // 画质：JPEG 质量（0-9，9 最高）。仅当服务器使用 Tight 编码且启用 JPEG
+    // 时生效；若只支持 Raw/Hextile/ZRLE 等无损编码则无影响。
+    rfb.qualityLevel = Math.max(0, Math.min(9, Math.round(cfg.quality ?? 6)))
+    // 压缩级别固定 2：Tight 压缩是无损的，级别只影响 CPU/带宽，不影响画质
+    rfb.compressionLevel = 2
+    rfb.viewOnly = cfg.viewOnly
+    // 本地缩放由下面的 transform 负责，关闭 noVNC 自带缩放避免冲突
+    rfb.scaleViewport = false
+    // 开启后 noVNC 会在窗口尺寸变化时发送 SetDesktopSize（TigerVNC 的动态
+    // 分辨率逻辑）；若服务器不支持，它不会发送请求，自动走本地拉伸回退。
+    rfb.resizeSession = wantRemoteResize
+
+    // 安全兜底：切换到其他标签页时本视图 display:none，容器尺寸变为 0，
+    // noVNC 会把 0x0 当成新分辨率发给远端（部分服务器会报错甚至断开）。
+    // 这里统一拦截 0 尺寸的远端 resize 请求；切回可见后 ResizeObserver 会
+    // 以真实尺寸重新触发一次。
+    const resizeInternal = rfb as unknown as { _requestRemoteResize?: () => void }
+    const rawRequestRemoteResize = resizeInternal._requestRemoteResize?.bind(rfb)
+    const requestRemoteResizeSafe = (): void => {
+      if (!wantRemoteResize || !rawRequestRemoteResize) return
+      const rect = screen.getBoundingClientRect()
+      if (rect.width < 2 || rect.height < 2) return
+      rawRequestRemoteResize()
+    }
+    if (wantRemoteResize && rawRequestRemoteResize) {
+      resizeInternal._requestRemoteResize = requestRemoteResizeSafe
+    }
 
     // 侧键在部分平台会触发 auxclick（默认前进/后退），阻止 Electron 页面导航
     const onAuxClick = (e: MouseEvent): void => {
       if (e.button === 3 || e.button === 4) e.preventDefault()
     }
     screen.addEventListener('auxclick', onAuxClick, true)
-
-    // 缩放方式
-    const scaleMode: VNCScaleMode = cfg.scaleMode ?? (cfg.scaleView ? 'fit' : 'none')
 
     // 当前实际缩放比例，供鼠标坐标换算使用
     const scaleRef = { x: 1, y: 1 }
@@ -228,11 +257,20 @@ export default function VNCView({ tab }: Props) {
     screen.addEventListener('mousedown', onMappedMouseDown, true)
     screen.addEventListener('mouseup', onMappedMouseUp, true)
 
-    // 手动控制画面缩放（none/fit/fill，居中）。
+    let connected = false
+    // 记录上次请求过的容器尺寸，避免远端画面变化（MutationObserver）时
+    // 反复发送相同的 SetDesktopSize；只有容器尺寸真的变了才请求。
+    let lastRemoteReqW = -1
+    let lastRemoteReqH = -1
+
+    // 手动控制画面缩放（none/fit/fill/stretch，居中）。
     // 注意：novnc 内部会监听 canvas 父容器尺寸变化（ResizeObserver），
     // 在容器 resize 时把 canvas.style.width/height 重置为原始分辨率，
     // 覆盖直接设置尺寸的方式。因此改用 CSS transform: scale() 缩放，
     // 不受 novnc 重置 width/height 的影响。
+    //
+    // fill 模式在远端成功动态改分辨率后，canvas 原始尺寸≈容器尺寸，此处
+    // 缩放比例≈1；若远端不支持 SetDesktopSize，则此处退化为拉伸铺满。
     const applyScale = (): void => {
       const canvas = screen.querySelector('canvas')
       const wrap = screen.parentElement
@@ -251,6 +289,7 @@ export default function VNCView({ tab }: Props) {
           scaleY = 1
           break
         case 'fill':
+        case 'stretch':
           scaleX = cw / iw
           scaleY = ch / ih
           break
@@ -262,6 +301,7 @@ export default function VNCView({ tab }: Props) {
           break
         }
       }
+
       const visualW = iw * scaleX
       const visualH = ih * scaleY
       scaleRef.x = scaleX
@@ -272,11 +312,44 @@ export default function VNCView({ tab }: Props) {
         scaleX === 1 && scaleY === 1 ? 'none' : `scale(${scaleX}, ${scaleY})`
       canvas.style.left = `${(cw - visualW) / 2}px`
       canvas.style.top = `${(ch - visualH) / 2}px`
+
+      // 容器尺寸变化（拖动窗口、最大化、Electron 全屏）时，主动请求远端
+      // 分辨率同步。noVNC 自带 ResizeObserver 在部分平台/全屏切换下不一定
+      // 触发，这里兜底；远端不支持时该调用直接返回，由上面的 transform 拉伸。
+      if (wantRemoteResize && (cw !== lastRemoteReqW || ch !== lastRemoteReqH)) {
+        lastRemoteReqW = cw
+        lastRemoteReqH = ch
+        requestRemoteResizeSafe()
+      }
     }
 
     const wrapEl = screen.parentElement
     const ro = new ResizeObserver(() => applyScale())
     if (wrapEl) ro.observe(wrapEl)
+
+    // noVNC 1.7 不会派发 "resize" 事件：远端动态改分辨率后，canvas 的
+    // width/height 属性会变化，但容器尺寸不变，ResizeObserver 不会触发。
+    // 这里监听 canvas 尺寸属性，及时重算缩放，避免小分辨率→大分辨率后
+    // 仍沿用旧的 transform 导致画面偏移/超出容器。
+    let canvasRafId = 0
+    const canvasSizeObserver = new MutationObserver(() => {
+      window.cancelAnimationFrame(canvasRafId)
+      canvasRafId = window.requestAnimationFrame(() => {
+        applyScale()
+        if (!connected) return
+        const c = screen.querySelector('canvas')
+        if (c && c.width > 0 && c.height > 0) {
+          setMsg(`已连接 (桌面 ${c.width}x${c.height})`)
+        }
+      })
+    })
+    const canvasEl = screen.querySelector('canvas')
+    if (canvasEl) {
+      canvasSizeObserver.observe(canvasEl, {
+        attributes: true,
+        attributeFilter: ['width', 'height']
+      })
+    }
     // 窗口尺寸变化（拖动/最大化到不同屏幕）时重新缩放。
     // resize 事件触发时布局可能尚未更新（clientWidth 为中间值），
     // 用 requestAnimationFrame 延迟到下一帧、布局稳定后再应用，并合并连续事件。
@@ -291,7 +364,6 @@ export default function VNCView({ tab }: Props) {
     }
     window.addEventListener('resize', onWinResize)
 
-    let connected = false
     const timeout = window.setTimeout(() => {
       if (!connected) setMsg('连接超时，请检查 VNC 服务器地址与端口')
     }, 15000)
@@ -312,13 +384,8 @@ export default function VNCView({ tab }: Props) {
       applyScale()
       showSize()
     }
-    const onResize = (e: CustomEvent): void => {
-      applyScale()
-      const w = e.detail?.width
-      const h = e.detail?.height
-      setMsg(w && h ? `已连接 (桌面 ${w}x${h})` : '已连接')
-    }
     const onDisconnect = (e: CustomEvent): void => {
+      connected = false
       const clean = e.detail?.clean
       if (securityErrRef.current) {
         setMsg(securityErrRef.current)
@@ -361,7 +428,6 @@ export default function VNCView({ tab }: Props) {
     }, 1500)
 
     rfb.addEventListener('connect', onConnect)
-    rfb.addEventListener('resize', onResize)
     rfb.addEventListener('disconnect', onDisconnect)
     rfb.addEventListener('credentialsrequired', onCredentials)
     rfb.addEventListener('securityfailure', onSecurity)
@@ -392,7 +458,9 @@ export default function VNCView({ tab }: Props) {
 
     return () => {
       window.cancelAnimationFrame(rafId)
+      window.cancelAnimationFrame(canvasRafId)
       ro.disconnect()
+      canvasSizeObserver.disconnect()
       window.removeEventListener('resize', onWinResize)
       window.clearTimeout(timeout)
       window.clearInterval(clipTimer)
@@ -404,7 +472,6 @@ export default function VNCView({ tab }: Props) {
       screen.removeEventListener('mousedown', onMappedMouseDown, true)
       screen.removeEventListener('mouseup', onMappedMouseUp, true)
       rfb.removeEventListener('connect', onConnect)
-      rfb.removeEventListener('resize', onResize)
       rfb.removeEventListener('disconnect', onDisconnect)
       rfb.removeEventListener('credentialsrequired', onCredentials)
       rfb.removeEventListener('securityfailure', onSecurity)

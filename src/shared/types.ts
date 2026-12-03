@@ -38,8 +38,15 @@ export interface SerialProfile {
   rfc2217?: boolean
 }
 
-/** VNC 画面缩放方式 */
-export type VNCScaleMode = 'none' | 'fit' | 'fill'
+/**
+ * VNC 画面缩放方式（参考 TigerVNC）：
+ * - none:    不缩放（原始分辨率）
+ * - fit:     等比缩放适配容器（完整显示，可能留边）
+ * - fill:    智能铺满：优先请求远端动态调整分辨率以匹配窗口（画质最佳），
+ *            远端不支持时自动回退为拉伸铺满
+ * - stretch: 强制拉伸铺满容器，不调整远端分辨率
+ */
+export type VNCScaleMode = 'none' | 'fit' | 'fill' | 'stretch'
 
 /** VNC 自定义按键映射：按 from 时改为发送 to 组合键 */
 export interface VNCKeyMapping {
@@ -69,9 +76,10 @@ export interface VNCProfile {
   quality: number
   /**
    * 缩放方式（新）：
-   * - none: 不缩放（原始分辨率）
-   * - fit:  等比缩放适配容器（完整显示，可能留边）
-   * - fill: 拉伸铺满容器（可能变形）
+   * - none:    不缩放（原始分辨率）
+   * - fit:     等比缩放适配容器（完整显示，可能留边）
+   * - fill:    智能铺满（优先动态改远端分辨率；不支持时回退拉伸）
+   * - stretch: 强制拉伸铺满（不调整远端分辨率）
    */
   scaleMode?: VNCScaleMode
 }

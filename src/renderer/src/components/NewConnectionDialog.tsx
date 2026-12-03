@@ -748,7 +748,7 @@ export default function NewConnectionDialog({
                 {field(
                   '缩放方式',
                   <select
-                    value={vnc.scaleMode ?? (vnc.scaleView ? 'fit' : 'none')}
+                    value={vnc.scaleMode ?? (vnc.scaleView ? 'fill' : 'none')}
                     onChange={(e) =>
                       setVnc({
                         ...vnc,
@@ -758,7 +758,8 @@ export default function NewConnectionDialog({
                   >
                     <option value="none">不缩放（原始尺寸）</option>
                     <option value="fit">等比适配（完整显示）</option>
-                    <option value="fill">拉伸铺满容器</option>
+                    <option value="fill">智能铺满（优先动态改分辨率）</option>
+                    <option value="stretch">拉伸铺满（不改远端分辨率）</option>
                   </select>
                 )}
                 <label className="form-field checkbox-field">
