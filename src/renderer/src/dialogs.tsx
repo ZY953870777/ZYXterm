@@ -5,10 +5,18 @@
  * 导致其后 SSH 终端等页面“键入无反应”。这里用独立的 React 根挂一个覆盖层，
  * 关闭时自动把焦点还给打开前的元素（如 xterm 的隐藏 textarea）。
  */
-import { useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 
+/** 路径输入框的动态候选项 */
+export interface PromptSuggestion {
+  value: string
+  label?: string
+  hint?: string
+}
+
 interface DialogReq {
+  id: number
   kind: 'alert' | 'confirm' | 'prompt'
   message: string
   danger?: boolean
@@ -17,6 +25,12 @@ interface DialogReq {
   placeholder?: string
   /** prompt：是否为密码输入（不回显） */
   password?: boolean
+  /** prompt：默认填入的文本 */
+  value?: string
+  /** prompt：聚焦时是否全选默认文本 */
+  selectAll?: boolean
+  /** prompt：输入时动态获取候选（用于远端路径提示） */
+  suggest?: (input: string) => Promise<PromptSuggestion[]>
   /** prompt：确定时返回的输入值；alert/confirm 恒 true */
   resolve: (ok: boolean | string) => void
   prevFocus: HTMLElement | null
@@ -29,7 +43,12 @@ interface ShowOpts {
   okText?: string
   placeholder?: string
   password?: boolean
+  value?: string
+  selectAll?: boolean
+  suggest?: (input: string) => Promise<PromptSuggestion[]>
 }
+
+let dialogSeq = 0
 
 let queue: DialogReq[] = []
 let current: DialogReq | null = null
@@ -64,7 +83,7 @@ export function showDialog(opts: ShowOpts): Promise<boolean | string> {
   return new Promise<boolean | string>((resolve) => {
     const prevFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
-    queue.push({ ...opts, resolve, prevFocus })
+    queue.push({ ...opts, id: ++dialogSeq, resolve, prevFocus })
     if (!current) current = queue.shift() ?? null
     emit()
   })
@@ -91,14 +110,24 @@ export function uiConfirm(
 /** 输入框（确定/取消），返回输入值；取消/关闭返回 null */
 export function uiPrompt(
   message: string,
-  opts?: { okText?: string; placeholder?: string; password?: boolean }
+  opts?: {
+    okText?: string
+    placeholder?: string
+    password?: boolean
+    value?: string
+    selectAll?: boolean
+    suggest?: (input: string) => Promise<PromptSuggestion[]>
+  }
 ): Promise<string | null> {
   return showDialog({
     kind: 'prompt',
     message,
     okText: opts?.okText,
     placeholder: opts?.placeholder,
-    password: opts?.password
+    password: opts?.password,
+    value: opts?.value,
+    selectAll: opts?.selectAll,
+    suggest: opts?.suggest
   }).then((v) => (typeof v === 'string' ? v : null))
 }
 
@@ -122,8 +151,74 @@ function finish(ok: boolean | string): void {
 
 function Host() {
   const d = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const suggestRef = useRef<HTMLDivElement>(null)
+  const timerRef = useRef<number | null>(null)
+  const seqRef = useRef(0)
+  const [suggestions, setSuggestions] = useState<PromptSuggestion[]>([])
+  const [suggestIdx, setSuggestIdx] = useState(-1)
+
+  const scheduleSuggest = (text: string): void => {
+    if (!d || d.kind !== 'prompt' || !d.suggest) {
+      setSuggestions([])
+      return
+    }
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    const seq = ++seqRef.current
+    timerRef.current = window.setTimeout(() => {
+      void d
+        .suggest!(text)
+        .then((list) => {
+          if (seq !== seqRef.current) return
+          setSuggestions(list)
+          setSuggestIdx(-1)
+        })
+        .catch(() => {
+          if (seq === seqRef.current) setSuggestions([])
+        })
+    }, 150)
+  }
+
+  useEffect(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    seqRef.current++
+    setSuggestions([])
+    setSuggestIdx(-1)
+    if (!d) return
+    if (d.kind === 'prompt') {
+      requestAnimationFrame(() => {
+        const el = inputRef.current
+        if (!el) return
+        el.focus()
+        if (d.selectAll) el.select()
+        if (d.suggest) scheduleSuggest(el.value)
+      })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [d])
+
+  useEffect(() => {
+    if (suggestIdx < 0) return
+    const el = suggestRef.current?.querySelector('.prompt-suggest-item.active')
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [suggestIdx])
+
   if (!d) return null
   const isConfirm = d.kind === 'confirm'
+  const pickSuggestion = (s: PromptSuggestion): void => {
+    const el = inputRef.current
+    if (!el) return
+    el.value = s.value.endsWith('/') ? s.value : s.value + '/'
+    el.focus()
+    setSuggestIdx(-1)
+    scheduleSuggest(el.value)
+  }
+  const finishInput = (): void => {
+    finish(d.kind === 'prompt' ? (inputRef.current?.value ?? '') : true)
+  }
   return (
     <div
       className="dialog-mask"
@@ -141,18 +236,68 @@ function Host() {
         <div className="dialog-body">
           <p className="confirm-text">{d.message}</p>
           {d.kind === 'prompt' && (
-            <input
-              className="prompt-input"
-              type={d.password ? 'password' : 'text'}
-              placeholder={d.placeholder}
-              autoFocus
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  finish((e.target as HTMLInputElement).value)
-                }
-              }}
-            />
+            <>
+              <input
+                key={d.id}
+                ref={inputRef}
+                className="prompt-input"
+                type={d.password ? 'password' : 'text'}
+                defaultValue={d.value ?? ''}
+                placeholder={d.placeholder}
+                autoFocus
+                onChange={(e) => scheduleSuggest(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' && suggestions.length > 0) {
+                    e.preventDefault()
+                    setSuggestIdx((i) => (i + 1) % suggestions.length)
+                    return
+                  }
+                  if (e.key === 'ArrowUp' && suggestions.length > 0) {
+                    e.preventDefault()
+                    setSuggestIdx((i) =>
+                      i <= 0 ? suggestions.length - 1 : i - 1
+                    )
+                    return
+                  }
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (suggestIdx >= 0 && suggestions[suggestIdx]) {
+                      pickSuggestion(suggestions[suggestIdx])
+                      return
+                    }
+                    finishInput()
+                    return
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    finish(false)
+                  }
+                }}
+              />
+              {d.suggest && suggestions.length > 0 && (
+                <div className="prompt-suggest" ref={suggestRef}>
+                  {suggestions.map((s, i) => (
+                    <div
+                      key={s.value}
+                      className={`prompt-suggest-item${
+                        i === suggestIdx ? ' active' : ''
+                      }`}
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        pickSuggestion(s)
+                      }}
+                    >
+                      <span className="prompt-suggest-label">
+                        {s.label ?? s.value}
+                      </span>
+                      {s.hint && (
+                        <span className="prompt-suggest-hint">{s.hint}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           )}
           <div className="confirm-actions">
             {d.kind !== 'alert' && (
@@ -162,12 +307,7 @@ function Host() {
             )}
             <button
               className={`btn-primary${d.danger ? ' confirm-danger' : ''}`}
-              onClick={() => {
-                const input = document.querySelector<HTMLInputElement>(
-                  '#zyxterm-ui-dialog-host .prompt-input'
-                )
-                finish(d.kind === 'prompt' ? (input?.value ?? '') : true)
-              }}
+              onClick={finishInput}
             >
               {d.okText ?? (isConfirm ? '确定' : '知道了')}
             </button>

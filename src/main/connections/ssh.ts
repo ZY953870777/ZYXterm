@@ -529,6 +529,250 @@ export class SSHSession implements BaseSession {
     })
   }
 
+  /** SFTP 递归下载：远端文件/目录 → 本地路径 */
+  private async downloadRecursive(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    localPath: string
+  ): Promise<void> {
+    const st = await new Promise<Stats>((resolve, reject) => {
+      sftp.lstat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)))
+    })
+    if (typeof st.isDirectory === 'function' && st.isDirectory()) {
+      await fs.promises.mkdir(localPath, { recursive: true })
+      const list = await new Promise<Array<{ filename: string }>>((resolve, reject) => {
+        sftp.readdir(remotePath, (err, files) => (err ? reject(err) : resolve(files)))
+      })
+      for (const f of list) {
+        await this.downloadRecursive(
+          sftp,
+          path.posix.join(remotePath, f.filename),
+          path.join(localPath, f.filename)
+        )
+      }
+    } else {
+      const data = await new Promise<Buffer>((resolve, reject) => {
+        sftp.readFile(remotePath, (err, buf) => (err ? reject(err) : resolve(buf)))
+      })
+      await fs.promises.writeFile(localPath, data)
+    }
+  }
+
+  /** 下载远端文件/目录到本地路径 */
+  async downloadPath(remotePath: string, localPath: string): Promise<void> {
+    const sftp = await this.ensureSftp()
+    await this.downloadRecursive(sftp, remotePath, localPath)
+  }
+
+  /** SFTP 递归上传：本地文件/目录 → 远端路径 */
+  private async uploadRecursive(
+    sftp: SFTPWrapper,
+    localPath: string,
+    remotePath: string
+  ): Promise<void> {
+    const st = await fs.promises.stat(localPath)
+    if (st.isDirectory()) {
+      await new Promise<void>((resolve, reject) => {
+        sftp.mkdir(remotePath, (err) => (err ? reject(err) : resolve()))
+      })
+      const list = await fs.promises.readdir(localPath)
+      for (const name of list) {
+        await this.uploadRecursive(
+          sftp,
+          path.join(localPath, name),
+          path.posix.join(remotePath, name)
+        )
+      }
+    } else {
+      const data = await fs.promises.readFile(localPath)
+      await new Promise<void>((resolve, reject) => {
+        sftp.writeFile(remotePath, data, (err) => (err ? reject(err) : resolve()))
+      })
+    }
+  }
+
+  /** 上传本地文件/目录到远端路径 */
+  async uploadPath(localPath: string, remotePath: string): Promise<void> {
+    const sftp = await this.ensureSftp()
+    await this.uploadRecursive(sftp, localPath, remotePath)
+  }
+
+  /** 查询远端路径信息（不存在返回 exists=false） */
+  async statPath(
+    remotePath: string
+  ): Promise<{ exists: boolean; type: 'dir' | 'file' | 'link' }> {
+    try {
+      const sftp = await this.ensureSftp()
+      const st = await new Promise<Stats>((resolve, reject) => {
+        sftp.lstat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)))
+      })
+      const isDir = typeof st.isDirectory === 'function' && st.isDirectory()
+      const isLink = typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()
+      return { exists: true, type: isDir ? 'dir' : isLink ? 'link' : 'file' }
+    } catch {
+      return { exists: false, type: 'file' }
+    }
+  }
+
+  /** SFTP 递归删除（文件/目录/符号链接） */
+  private async removeRecursive(sftp: SFTPWrapper, remotePath: string): Promise<void> {
+    const st = await new Promise<Stats>((resolve, reject) => {
+      sftp.lstat(remotePath, (err, stats) => (err ? reject(err) : resolve(stats)))
+    })
+    if (typeof st.isDirectory === 'function' && st.isDirectory()) {
+      const list = await new Promise<Array<{ filename: string }>>((resolve, reject) => {
+        sftp.readdir(remotePath, (err, files) => (err ? reject(err) : resolve(files)))
+      })
+      for (const f of list) {
+        await this.removeRecursive(sftp, path.posix.join(remotePath, f.filename))
+      }
+      await new Promise<void>((resolve, reject) => {
+        sftp.rmdir(remotePath, (err) => (err ? reject(err) : resolve()))
+      })
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        sftp.unlink(remotePath, (err) => (err ? reject(err) : resolve()))
+      })
+    }
+  }
+
+  /** 删除远端文件或目录（目录递归删除） */
+  async removePath(remotePath: string): Promise<void> {
+    const sftp = await this.ensureSftp()
+    await this.removeRecursive(sftp, remotePath)
+  }
+
+  /** 重命名 / 移动远端路径；目标已存在时按 overwrite 决定覆盖或返回冲突 */
+  async renamePath(
+    oldPath: string,
+    newPath: string,
+    overwrite: boolean
+  ): Promise<{ ok: boolean; exists?: boolean; error?: string }> {
+    try {
+      if (newPath === oldPath || newPath.startsWith(oldPath.replace(/\/+$/, '') + '/')) {
+        return { ok: false, error: '不能移动到源路径内部' }
+      }
+      const sftp = await this.ensureSftp()
+      const info = await this.statPath(newPath)
+      if (info.exists) {
+        if (!overwrite) return { ok: false, exists: true }
+        await this.removeRecursive(sftp, newPath)
+      }
+      await new Promise<void>((resolve, reject) => {
+        sftp.rename(oldPath, newPath, (err) => (err ? reject(err) : resolve()))
+      })
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  }
+
+  /** SFTP 递归复制（目录会完整复制其内容） */
+  private async copyRecursive(
+    sftp: SFTPWrapper,
+    src: string,
+    dest: string
+  ): Promise<void> {
+    const st = await new Promise<Stats>((resolve, reject) => {
+      sftp.lstat(src, (err, stats) => (err ? reject(err) : resolve(stats)))
+    })
+    if (typeof st.isDirectory === 'function' && st.isDirectory()) {
+      await new Promise<void>((resolve, reject) => {
+        sftp.mkdir(dest, (err) => (err ? reject(err) : resolve()))
+      })
+      const list = await new Promise<Array<{ filename: string }>>((resolve, reject) => {
+        sftp.readdir(src, (err, files) => (err ? reject(err) : resolve(files)))
+      })
+      for (const f of list) {
+        await this.copyRecursive(
+          sftp,
+          path.posix.join(src, f.filename),
+          path.posix.join(dest, f.filename)
+        )
+      }
+    } else {
+      const data = await new Promise<Buffer>((resolve, reject) => {
+        sftp.readFile(src, (err, buf) => (err ? reject(err) : resolve(buf)))
+      })
+      await new Promise<void>((resolve, reject) => {
+        sftp.writeFile(dest, data, (err) => (err ? reject(err) : resolve()))
+      })
+    }
+  }
+
+  /** 复制远端路径；目标已存在时按 overwrite 决定覆盖或返回冲突 */
+  async copyPath(
+    src: string,
+    dest: string,
+    overwrite: boolean
+  ): Promise<{ ok: boolean; exists?: boolean; error?: string }> {
+    try {
+      if (dest === src || dest.startsWith(src.replace(/\/+$/, '') + '/')) {
+        return { ok: false, error: '不能复制到源路径内部' }
+      }
+      const sftp = await this.ensureSftp()
+      const info = await this.statPath(dest)
+      if (info.exists) {
+        if (!overwrite) return { ok: false, exists: true }
+        await this.removeRecursive(sftp, dest)
+      }
+      await this.copyRecursive(sftp, src, dest)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  }
+
+  /** 执行一次性命令并收集二进制 stdout（用于打包下载目录） */
+  private execRaw(
+    cmd: string,
+    timeout = 120000
+  ): Promise<{ stdout: Buffer; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      if (!this.client) {
+        reject(new Error('SSH 未连接'))
+        return
+      }
+      const timer = setTimeout(() => reject(new Error('命令执行超时')), timeout)
+      this.client.exec(cmd, (err, ch) => {
+        if (err) {
+          clearTimeout(timer)
+          reject(err)
+          return
+        }
+        const chunks: Buffer[] = []
+        let errOut = ''
+        ch.on('data', (d: Buffer) => chunks.push(Buffer.from(d)))
+        ch.stderr.on('data', (d: Buffer) => {
+          errOut += d.toString('utf8')
+        })
+        ch.on('close', () => {
+          clearTimeout(timer)
+          resolve({ stdout: Buffer.concat(chunks), stderr: errOut })
+        })
+        ch.on('error', (e: Error) => {
+          clearTimeout(timer)
+          reject(e)
+        })
+      })
+    })
+  }
+
+  /** 目录打包为 tar.gz（浏览器下载目录时使用） */
+  async downloadArchive(
+    remotePath: string
+  ): Promise<{ data: Buffer; name: string }> {
+    const clean = remotePath.replace(/\/+$/, '')
+    const name = path.posix.basename(clean)
+    const parent = path.posix.dirname(clean)
+    if (!name || name === '.' || name === '..') throw new Error('无法打包该目录')
+    const { stdout, stderr } = await this.execRaw(
+      `tar czf - -C ${shellQuote(parent)} -- ${shellQuote(name)}`
+    )
+    if (stdout.length === 0) throw new Error(stderr.trim() || '打包失败')
+    return { data: stdout, name: `${name}.tar.gz` }
+  }
+
   /** SFTP realpath：交给服务器解析 `~`/相对路径/符号链接（受限时回退本地解析） */
   private async sftpRealpath(p: string): Promise<string> {
     try {

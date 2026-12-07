@@ -1,6 +1,7 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
 import { randomUUID, scryptSync, createCipheriv, createDecipheriv, randomBytes } from 'crypto'
 import { appendFileSync, promises as fsp } from 'fs'
+import path from 'path'
 import { ConnectionManager } from './connections/manager'
 import { SerialSession } from './connections/serial'
 import { SSHSession } from './connections/ssh'
@@ -9,6 +10,8 @@ import { getSerialPortModule } from './serialport-loader'
 import { ProfileStore } from './store'
 import { checkForUpdates, downloadUpdate, quitAndInstall } from './updater'
 import { WindowManager } from './window-manager'
+import { createClipTempDir, createOpenTempDir } from './temp-files'
+import { readFileClipboard, writeFileClipboard } from './file-clipboard'
 import {
   ConfigBackupFile,
   ConnectionProfile,
@@ -421,6 +424,17 @@ export function registerIpc(
     const s = sshSession(id)
     if (!s) return { saved: false, error: '会话不可用' }
     try {
+      const info = await s.statPath(remotePath)
+      if (info.type === 'dir') {
+        const { data, name } = await s.downloadArchive(remotePath)
+        const res = await dialog.showSaveDialog({
+          title: '保存目录到本地',
+          defaultPath: name
+        })
+        if (res.canceled || !res.filePath) return { saved: false }
+        await fsp.writeFile(res.filePath, data)
+        return { saved: true, path: res.filePath }
+      }
       const data = await s.downloadFile(remotePath)
       const name = remotePath.split('/').pop() || 'download'
       const res = await dialog.showSaveDialog({
@@ -434,6 +448,127 @@ export function registerIpc(
       return { saved: false, error: (e as Error).message }
     }
   })
+
+  // 打开远端文件：下载到临时目录后交给系统默认程序
+  ipcMain.handle('ssh:open', async (_e, id: string, remotePath: string) => {
+    const s = sshSession(id)
+    if (!s) return { ok: false, error: '会话不可用' }
+    try {
+      const data = await s.downloadFile(remotePath)
+      const rawName = remotePath.split('/').pop() || 'file'
+      const name = rawName.replace(/[^\w.\- ]+/g, '_') || 'file'
+      const dir = await createOpenTempDir()
+      const file = path.join(dir, name)
+      await fsp.writeFile(file, data)
+      const err = await shell.openPath(file)
+      if (err) return { ok: false, error: err }
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  })
+
+  // 删除远端文件/目录（目录递归删除）
+  ipcMain.handle('ssh:delete', async (_e, id: string, remotePath: string) => {
+    const s = sshSession(id)
+    if (!s) return { ok: false, error: '会话不可用' }
+    try {
+      await s.removePath(remotePath)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  })
+
+  // 重命名远端文件/目录（目标存在时由渲染层确认后以 overwrite 覆盖）
+  ipcMain.handle(
+    'ssh:rename',
+    async (
+      _e,
+      id: string,
+      oldPath: string,
+      newPath: string,
+      overwrite: boolean
+    ) => {
+      const s = sshSession(id)
+      if (!s) return { ok: false, error: '会话不可用' }
+      return s.renamePath(oldPath, newPath, overwrite)
+    }
+  )
+
+  // 复制远端文件/目录（目标存在时由渲染层确认后以 overwrite 覆盖）
+  ipcMain.handle(
+    'ssh:copy',
+    async (_e, id: string, src: string, dest: string, overwrite: boolean) => {
+      const s = sshSession(id)
+      if (!s) return { ok: false, error: '会话不可用' }
+      return s.copyPath(src, dest, overwrite)
+    }
+  )
+
+  // 复制远端文件/目录到系统剪贴板（先下载到本地临时目录）
+  ipcMain.handle('ssh:copyToClipboard', async (_e, id: string, remotePath: string) => {
+    const s = sshSession(id)
+    if (!s) return { ok: false, error: '会话不可用' }
+    try {
+      const clean = remotePath.replace(/\/+$/, '')
+      const rawName = path.posix.basename(clean) || 'item'
+      const name =
+        process.platform === 'win32'
+          ? rawName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+          : rawName
+      const dir = await createClipTempDir()
+      const localPath = path.join(dir, name)
+      await s.downloadPath(remotePath, localPath)
+      const ok = await writeFileClipboard([localPath])
+      if (!ok) return { ok: false, error: '写入系统剪贴板失败' }
+      return { ok: true, name }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  })
+
+  // 读取系统剪贴板中的本地文件/目录
+  ipcMain.handle('clipboard:readFiles', () => readFileClipboard())
+
+  // 将系统剪贴板中的本地文件/目录上传到远端目录
+  ipcMain.handle(
+    'ssh:pasteFiles',
+    async (
+      _e,
+      id: string,
+      localPaths: string[],
+      remoteDir: string,
+      overwrite: boolean
+    ) => {
+      const s = sshSession(id)
+      if (!s) return { ok: false, error: '会话不可用' }
+      try {
+        const dests = localPaths.map((p) =>
+          path.posix.join(remoteDir, path.basename(p))
+        )
+        if (!overwrite) {
+          const conflicts: string[] = []
+          for (const dest of dests) {
+            const info = await s.statPath(dest)
+            if (info.exists) conflicts.push(path.posix.basename(dest))
+          }
+          if (conflicts.length > 0) return { ok: false, exists: true, conflicts }
+        }
+        for (let i = 0; i < localPaths.length; i++) {
+          const dest = dests[i]
+          if (overwrite) {
+            const info = await s.statPath(dest)
+            if (info.exists) await s.removePath(dest)
+          }
+          await s.uploadPath(localPaths[i], dest)
+        }
+        return { ok: true }
+      } catch (e) {
+        return { ok: false, error: (e as Error).message }
+      }
+    }
+  )
 
   // 上传本地文件到远端路径
   ipcMain.handle(

@@ -269,6 +269,38 @@ const api = {
     localPath: string
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('ssh:upload', id, remotePath, localPath),
+  sshOpen: (id: string, remotePath: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('ssh:open', id, remotePath),
+  sshDelete: (id: string, remotePath: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('ssh:delete', id, remotePath),
+  sshRename: (
+    id: string,
+    oldPath: string,
+    newPath: string,
+    overwrite: boolean
+  ): Promise<{ ok: boolean; exists?: boolean; error?: string }> =>
+    ipcRenderer.invoke('ssh:rename', id, oldPath, newPath, overwrite),
+  sshCopy: (
+    id: string,
+    src: string,
+    dest: string,
+    overwrite: boolean
+  ): Promise<{ ok: boolean; exists?: boolean; error?: string }> =>
+    ipcRenderer.invoke('ssh:copy', id, src, dest, overwrite),
+  sshCopyToClipboard: (
+    id: string,
+    remotePath: string
+  ): Promise<{ ok: boolean; name?: string; error?: string }> =>
+    ipcRenderer.invoke('ssh:copyToClipboard', id, remotePath),
+  readClipboardFiles: (): Promise<string[]> =>
+    ipcRenderer.invoke('clipboard:readFiles'),
+  sshPasteFiles: (
+    id: string,
+    localPaths: string[],
+    remoteDir: string,
+    overwrite: boolean
+  ): Promise<{ ok: boolean; exists?: boolean; conflicts?: string[]; error?: string }> =>
+    ipcRenderer.invoke('ssh:pasteFiles', id, localPaths, remoteDir, overwrite),
     // Electron 32+ 用 webUtils.getPathForFile；legacy（Electron 22）没有该 API，
     // 但 File.path 仍可用。
     getPathForFile: (file: File): string => {

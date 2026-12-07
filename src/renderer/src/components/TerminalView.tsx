@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { uiAlert, uiConfirm } from '../dialogs'
+import { PromptSuggestion, uiAlert, uiConfirm, uiPrompt } from '../dialogs'
 import { Terminal } from 'xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import {
@@ -37,7 +37,7 @@ const XMODEM_RECV_KEY = 'zyxterm:xmodem-recv-path'
 /** POSIX 路径拼接 / 上级 */
 function posixJoin(a: string, b: string): string {
   if (a === '/' || a === '') return '/' + b
-  return a + '/' + b
+  return a.replace(/\/+$/, '') + '/' + b
 }
 function posixParent(p: string): string {
   const i = p.lastIndexOf('/')
@@ -554,6 +554,200 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
     [cwd, refreshDir]
   )
 
+  /** 打开：目录进入浏览，文件下载到临时目录后交给系统默认程序 */
+  const handleOpen = useCallback(
+    async (entry: SshDirEntry) => {
+      if (entry.type === 'dir') {
+        cdTo(entry.name)
+        return
+      }
+      const remote = posixJoin(cwd ?? '/', entry.name)
+      const res = await window.api.sshOpen(sessionIdRef.current, remote)
+      if (!res.ok) void uiAlert(`打开失败: ${res.error}`)
+    },
+    [cwd, cdTo]
+  )
+
+  /** 删除：二次确认后执行（目录递归删除） */
+  const handleDelete = useCallback(
+    async (entry: SshDirEntry) => {
+      const remote = posixJoin(cwd ?? '/', entry.name)
+      const kind = entry.type === 'dir' ? '文件夹' : '文件'
+      const extra =
+        entry.type === 'dir' ? '\n该文件夹及其中的所有内容都会被删除。' : ''
+      const ok = await uiConfirm(
+        `确定删除${kind} “${entry.name}”？${extra}\n此操作不可撤销。`,
+        { danger: true, okText: '删除' }
+      )
+      if (!ok) return
+      const res = await window.api.sshDelete(sessionIdRef.current, remote)
+      if (!res.ok) void uiAlert(`删除失败: ${res.error}`)
+      else void refreshDir()
+    },
+    [cwd, refreshDir]
+  )
+
+  /** 重命名：输入新名称；目标已存在时二次确认覆盖 */
+  const handleRename = useCallback(
+    async (entry: SshDirEntry) => {
+      const name = await uiPrompt(`重命名 “${entry.name}”`, {
+        value: entry.name,
+        selectAll: true,
+        placeholder: entry.name,
+        okText: '重命名'
+      })
+      if (name === null) return
+      const next = name.trim()
+      if (!next || next === entry.name) return
+      if (next.includes('/')) {
+        void uiAlert('名称不能包含 “/”')
+        return
+      }
+      const src = posixJoin(cwd ?? '/', entry.name)
+      const dest = posixJoin(cwd ?? '/', next)
+      let res = await window.api.sshRename(
+        sessionIdRef.current,
+        src,
+        dest,
+        false
+      )
+      if (!res.ok && res.exists) {
+        const ok = await uiConfirm(`“${next}” 已存在，确定覆盖？`, {
+          danger: true,
+          okText: '覆盖'
+        })
+        if (!ok) return
+        res = await window.api.sshRename(sessionIdRef.current, src, dest, true)
+      }
+      if (!res.ok) void uiAlert(`重命名失败: ${res.error}`)
+      else void refreshDir()
+    },
+    [cwd, refreshDir]
+  )
+
+  /** 复制到系统剪贴板：远端文件/目录下载到本地临时目录后写入剪贴板 */
+  const handleCopy = useCallback(
+    async (entry: SshDirEntry): Promise<string | null> => {
+      const remote = posixJoin(cwd ?? '/', entry.name)
+      const res = await window.api.sshCopyToClipboard(sessionIdRef.current, remote)
+      if (!res.ok) {
+        void uiAlert(`复制失败: ${res.error}`)
+        return null
+      }
+      return res.name ?? entry.name
+    },
+    [cwd]
+  )
+
+  /** 粘贴：读取系统剪贴板文件并上传到当前远端目录，覆盖前二次确认 */
+  const handlePaste = useCallback(async () => {
+    const files = await window.api.readClipboardFiles()
+    if (files.length === 0) {
+      void uiAlert('系统剪贴板中没有可粘贴的文件')
+      return
+    }
+    let res = await window.api.sshPasteFiles(
+      sessionIdRef.current,
+      files,
+      cwd ?? '/',
+      false
+    )
+    if (!res.ok && res.exists) {
+      const names = res.conflicts?.length ? res.conflicts.join('、') : '部分文件'
+      const ok = await uiConfirm(`目标位置已存在 ${names}，确定覆盖？`, {
+        danger: true,
+        okText: '覆盖'
+      })
+      if (!ok) return
+      res = await window.api.sshPasteFiles(
+        sessionIdRef.current,
+        files,
+        cwd ?? '/',
+        true
+      )
+    }
+    if (!res.ok) void uiAlert(`粘贴失败: ${res.error}`)
+    else void refreshDir()
+  }, [cwd, refreshDir])
+
+  /** 移动目标路径候选：按输入列出远端目录，供下拉框选择 */
+  const suggestMoveDirs = useCallback(
+    async (input: string): Promise<PromptSuggestion[]> => {
+      const value = input.trim()
+      const slash = value.lastIndexOf('/')
+      let dirPart: string
+      let prefix: string
+      if (slash >= 0) {
+        dirPart = value.slice(0, slash + 1) || '/'
+        prefix = value.slice(slash + 1)
+      } else {
+        dirPart = (cwd ?? '/').replace(/\/+$/, '') + '/'
+        prefix = value
+      }
+      try {
+        const r = await window.api.sshListDir(sessionIdRef.current, dirPart)
+        const base = dirPart === '/' ? '/' : dirPart.replace(/\/+$/, '') + '/'
+        return r.entries
+          .filter((e) => e.type === 'dir' && e.name.startsWith(prefix))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 50)
+          .map((e) => ({ value: base + e.name, label: e.name + '/' }))
+      } catch {
+        return []
+      }
+    },
+    [cwd]
+  )
+
+  /** 移动：将文件/目录移动到指定远端目录 */
+  const handleMove = useCallback(
+    async (entry: SshDirEntry) => {
+      const start = cwd ? cwd.replace(/\/+$/, '') + '/' : '/'
+      const target = await uiPrompt(
+        `将 “${entry.name}” 移动到目录（远端绝对路径）`,
+        {
+          value: start,
+          placeholder: start,
+          okText: '移动',
+          suggest: suggestMoveDirs
+        }
+      )
+      if (target === null) return
+      const dir = target.trim()
+      if (!dir || !dir.startsWith('/')) {
+        void uiAlert('请输入远端绝对路径，例如 /home/user/docs')
+        return
+      }
+      const src = posixJoin(cwd ?? '/', entry.name)
+      const dest = posixJoin(dir, entry.name)
+      if (dest === src) {
+        void uiAlert('目标目录与当前目录相同')
+        return
+      }
+      if (entry.type === 'dir' && dest.startsWith(src + '/')) {
+        void uiAlert('不能将文件夹移动到其自身内部')
+        return
+      }
+      let res = await window.api.sshRename(
+        sessionIdRef.current,
+        src,
+        dest,
+        false
+      )
+      if (!res.ok && res.exists) {
+        const ok = await uiConfirm(
+          `“${dir}” 中已存在 “${entry.name}”，确定覆盖？`,
+          { danger: true, okText: '覆盖' }
+        )
+        if (!ok) return
+        res = await window.api.sshRename(sessionIdRef.current, src, dest, true)
+      }
+      if (!res.ok) void uiAlert(`移动失败: ${res.error}`)
+      else void refreshDir()
+    },
+    [cwd, refreshDir, suggestMoveDirs]
+  )
+
   // ---------- 历史跳转 / 重跑 ----------
   const jumpToHistory = useCallback((entry: HistEntry) => {
     const term = termRef.current
@@ -915,7 +1109,13 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
           onGoUp={goUp}
           onRefresh={refreshDir}
           onManualCd={manualCd}
+          onOpen={handleOpen}
           onDownload={handleDownload}
+          onDelete={handleDelete}
+          onRename={handleRename}
+          onMove={handleMove}
+          onCopy={handleCopy}
+          onPaste={handlePaste}
           onUploadDrop={handleUpload}
         />
         <div

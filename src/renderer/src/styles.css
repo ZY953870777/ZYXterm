@@ -1191,8 +1191,69 @@ button {
   color: var(--accent);
 }
 
+.file-item.selected {
+  background: var(--accent);
+  color: #fff;
+}
+
+.file-tree-list:focus {
+  outline: none;
+}
+
 .file-item .file-ico {
   flex-shrink: 0;
+}
+
+/* 文件右键菜单 */
+.file-ctx-menu {
+  position: fixed;
+  z-index: 6000;
+  min-width: 150px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.file-ctx-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-ctx-menu button:hover {
+  background: var(--bg-hover);
+}
+
+.file-ctx-menu button.danger {
+  color: #f7768e;
+}
+
+.file-ctx-menu button.danger:hover {
+  background: rgba(247, 118, 142, 0.15);
+}
+
+.file-ctx-menu .ctx-ico {
+  width: 14px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.file-ctx-sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
 }
 
 .file-empty,
@@ -2060,6 +2121,47 @@ button {
 }
 .prompt-input:focus {
   border-color: var(--accent);
+}
+/* 路径输入下拉候选 */
+.prompt-suggest {
+  max-height: 220px;
+  margin: -10px 0 14px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+}
+.prompt-suggest-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.prompt-suggest-item:hover,
+.prompt-suggest-item.active {
+  background: var(--bg-hover);
+}
+.prompt-suggest-item.active {
+  outline: 1px solid var(--accent);
+}
+.prompt-suggest-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.prompt-suggest-hint {
+  flex-shrink: 0;
+  color: var(--text-dim);
+  font-size: 11px;
 }
 .confirm-actions {
   display: flex;
