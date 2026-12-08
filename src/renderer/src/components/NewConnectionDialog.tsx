@@ -18,6 +18,7 @@ import {
   eventToTargetSpec,
   isModifierKeyboardEvent
 } from '../keyMapping'
+import TerminalHighlightDialog from './TerminalHighlightDialog'
 
 interface Props {
   editProfile: ConnectionProfile | null
@@ -75,6 +76,53 @@ const DEFAULT_RDP: RDPProfile = {
   domain: ''
 }
 
+/**
+ * 解析 VNC 地址（ip:port）。ip 支持域名 / IPv4 / 带括号的 IPv6。
+ * port 规则：
+ * - 5900-5999：原样作为 TCP 端口；
+ * - 0-99：视为 VNC 显示号，实际 TCP 端口 = 5900 + xx（如 1 → 5901）；
+ * - 其它：原样作为 TCP 端口。
+ * 省略 port 时默认 5900。
+ */
+function parseVncAddress(input: string): {
+  host: string
+  port: number
+  error?: string
+} {
+  let s = input.trim()
+  if (!s) return { host: '', port: 5900 }
+  // 兼容 vnc://host:port 以及末尾路径
+  s = s.replace(/^vnc:\/\//i, '').split('/')[0]
+
+  let host = ''
+  let portStr = ''
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    if (end < 0) return { host: '', port: 5900, error: 'IPv6 地址缺少右括号 ]' }
+    host = s.slice(1, end).trim()
+    const rest = s.slice(end + 1).trim()
+    portStr = rest.startsWith(':') ? rest.slice(1).trim() : ''
+  } else {
+    const idx = s.lastIndexOf(':')
+    if (idx < 0) {
+      host = s.trim()
+    } else {
+      host = s.slice(0, idx).trim()
+      portStr = s.slice(idx + 1).trim()
+    }
+  }
+
+  if (!host) return { host: '', port: 5900, error: '请输入主机/IP' }
+  if (!portStr) return { host, port: 5900 }
+  if (!/^\d+$/.test(portStr)) return { host, port: 5900, error: '端口必须是数字' }
+
+  const n = Number(portStr)
+  if (n < 0 || n > 65535) return { host, port: 5900, error: '端口需在 0-65535 之间' }
+  const port = n < 100 ? 5900 + n : n
+  if (port > 65535) return { host, port: 5900, error: '解析后的端口超过 65535' }
+  return { host, port }
+}
+
 export default function NewConnectionDialog({
   editProfile,
   initialProtocol,
@@ -90,10 +138,20 @@ export default function NewConnectionDialog({
     editProfile?.serial ?? DEFAULT_SERIAL
   )
   const [vnc, setVnc] = useState<VNCProfile>(editProfile?.vnc ?? DEFAULT_VNC)
+  const [vncAddress, setVncAddress] = useState<string>(() => {
+    const v = editProfile?.vnc
+    if (!v) return ''
+    if (v.address) return v.address
+    return v.host ? `${v.host}:${v.port}` : ''
+  })
+  // 兼容旧配置：地址未改动时沿用原 host/port，避免把 <100 的原始端口误判为显示号
+  const [vncAddressEdited, setVncAddressEdited] = useState(false)
   const [rdp, setRdp] = useState<RDPProfile>(editProfile?.rdp ?? DEFAULT_RDP)
   const [connectNow, setConnectNow] = useState(true)
   const [ports, setPorts] = useState<SerialPortInfo[]>([])
   const [error, setError] = useState('')
+  // 全局终端关键字高亮规则配置（SSH 页面入口，多窗口共享同一份 localStorage）
+  const [highlightOpen, setHighlightOpen] = useState(false)
 
   const refreshPorts = async (): Promise<void> => {
     const list = await window.api.listSerialPorts()
@@ -115,6 +173,14 @@ export default function NewConnectionDialog({
     if (path) setSsh((prev) => ({ ...prev, privateKeyPath: path }))
   }
 
+  /** Address 输入变化：同步解析出只读的 host/port 供连接使用 */
+  const changeVncAddress = (value: string): void => {
+    setVncAddress(value)
+    setVncAddressEdited(true)
+    const parsed = parseVncAddress(value)
+    setVnc((prev) => ({ ...prev, host: parsed.host, port: parsed.port }))
+  }
+
   /** 名称留空时按协议自动生成默认名：SSH/VNC/RDP → host:port；串口本机 →
    *  串口设备路径、网络(TCP) → hostIP:port */
   const autoName = (): string => {
@@ -123,7 +189,7 @@ export default function NewConnectionDialog({
       return serial.path.trim()
     }
     if (protocol === 'ssh') return `${ssh.host.trim()}:${ssh.port}`
-    if (protocol === 'vnc') return `${vnc.host.trim()}:${vnc.port}`
+    if (protocol === 'vnc') return vncAddress.trim()
     if (protocol === 'rdp') return `${rdp.host.trim()}:${rdp.port}`
     return ''
   }
@@ -149,9 +215,23 @@ export default function NewConnectionDialog({
         return
       }
     }
-    if (protocol === 'vnc' && !vnc.host.trim()) {
-      setError('请输入 VNC 主机地址')
-      return
+    if (protocol === 'vnc') {
+      if (!vncAddressEdited) {
+        if (!vnc.host.trim()) {
+          setError('请输入 VNC 地址（格式 ip:port）')
+          return
+        }
+      } else {
+        const parsed = parseVncAddress(vncAddress)
+        if (!parsed.host) {
+          setError('请输入 VNC 地址（格式 ip:port）')
+          return
+        }
+        if (parsed.error) {
+          setError(`VNC 地址无效：${parsed.error}`)
+          return
+        }
+      }
     }
     if (protocol === 'rdp' && !rdp.host.trim()) {
       setError('请输入 RDP 主机地址')
@@ -162,13 +242,28 @@ export default function NewConnectionDialog({
       setError('请输入连接名称')
       return
     }
+    // VNC 以 Address 为准；未改动地址时保留原 host/port（兼容旧配置）
+    let vncOut: VNCProfile | undefined
+    if (protocol === 'vnc') {
+      if (vncAddressEdited) {
+        const parsed = parseVncAddress(vncAddress)
+        vncOut = {
+          ...vnc,
+          address: vncAddress.trim(),
+          host: parsed.host,
+          port: parsed.port
+        }
+      } else {
+        vncOut = { ...vnc, address: vncAddress.trim() }
+      }
+    }
     onSave(
       {
         name: finalName,
         protocol,
         ssh: protocol === 'ssh' ? ssh : undefined,
         serial: protocol === 'serial' ? serial : undefined,
-        vnc: protocol === 'vnc' ? vnc : undefined,
+        vnc: vncOut,
         rdp: protocol === 'rdp' ? rdp : undefined
       },
       connectNow
@@ -291,6 +386,7 @@ export default function NewConnectionDialog({
   }, [protocol, recording])
 
   return (
+    <>
     <div className="dialog-mask" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="dialog">
         <div className="dialog-header">
@@ -425,6 +521,29 @@ export default function NewConnectionDialog({
                   }
                   placeholder="如：cd /var/log && ls -lt | head"
                 />,
+                true
+              )}
+              {field(
+                '终端关键字高亮',
+                <div className="highlight-setting">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={ssh.highlightEnabled !== false}
+                      onChange={(e) =>
+                        setSsh({ ...ssh, highlightEnabled: e.target.checked })
+                      }
+                    />
+                    启用（仅高亮输出，使用全局关键字规则）
+                  </label>
+                  <button
+                    type="button"
+                    className="keymap-add"
+                    onClick={() => setHighlightOpen(true)}
+                  >
+                    设置关键字…
+                  </button>
+                </div>,
                 true
               )}
             </>
@@ -703,25 +822,32 @@ export default function NewConnectionDialog({
 
           {protocol === 'vnc' && (
             <>
+              {field(
+                '地址 (Address)',
+                <input
+                  value={vncAddress}
+                  onChange={(e) => changeVncAddress(e.target.value)}
+                  placeholder="如 192.168.1.100:5900 / example.com:1"
+                />,
+                true
+              )}
               <div className="form-row">
                 {field(
-                  '主机',
+                  '主机（只读）',
                   <input
+                    readOnly
                     value={vnc.host}
-                    onChange={(e) => setVnc({ ...vnc, host: e.target.value })}
-                    placeholder="192.168.1.100"
+                    placeholder="由地址自动解析"
                   />
                 )}
                 {field(
-                  '端口',
-                  <input
-                    type="number"
-                    value={vnc.port}
-                    onChange={(e) =>
-                      setVnc({ ...vnc, port: Number(e.target.value) || 5900 })
-                    }
-                  />
+                  '端口（只读）',
+                  <input readOnly value={vnc.port} placeholder="由地址自动解析" />
                 )}
+              </div>
+              <div className="form-hint">
+                地址格式 ip:port。端口填 59xx 时直接作为 TCP 端口；填 0-99 时视为 VNC
+                显示号（实际端口 = 5900 + xx，如 :1 → 5901）；其它端口直接使用。
               </div>
               {field(
                 '密码 (可选)',
@@ -923,5 +1049,9 @@ export default function NewConnectionDialog({
         </div>
       </div>
     </div>
+    {highlightOpen && (
+      <TerminalHighlightDialog onClose={() => setHighlightOpen(false)} />
+    )}
+    </>
   )
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import RFB from '@novnc/novnc'
 import { VNCScaleMode } from '@shared/types'
 import { Tab } from '../App'
+import { askConnectionPassword, VNC_AUTH_FAILED_EVENT } from '../connectionPassword'
 import {
   DEFAULT_KEY_MAPPINGS,
   compileMappings,
@@ -30,6 +31,8 @@ export default function VNCView({ tab }: Props) {
   const screenRef = useRef<HTMLDivElement>(null)
   const rfbRef = useRef<RFB | null>(null)
   const securityErrRef = useRef('')
+  // 避免 credentialsrequired 连续触发时弹出多个密码框
+  const credentialsPromptingRef = useRef(false)
   const [endpoint, setEndpoint] = useState<string | null>(tab.wsEndpoint ?? null)
   const [msg, setMsg] = useState('连接中…')
 
@@ -394,12 +397,46 @@ export default function VNCView({ tab }: Props) {
         setMsg(clean ? '已断开' : '连接被服务器关闭，请检查连接信息/密码')
       }
     }
-    const onCredentials = (): void => setMsg('服务器要求认证…')
+    const onCredentials = async (): Promise<void> => {
+      if (credentialsPromptingRef.current) return
+      credentialsPromptingRef.current = true
+      setMsg('服务器要求密码…')
+      const res = await askConnectionPassword(tab.profile, {
+        force: true,
+        reason: 'VNC 服务器要求输入密码'
+      })
+      credentialsPromptingRef.current = false
+      if (!res) {
+        setMsg('已取消输入密码')
+        try {
+          rfb.disconnect()
+        } catch {
+          /* ignore */
+        }
+        return
+      }
+      try {
+        rfb.sendCredentials({ password: res.profile.vnc?.password ?? '' })
+        setMsg(res.save ? '已保存密码，正在认证…' : '正在认证…')
+      } catch {
+        /* ignore */
+      }
+    }
+    let authFailedNotified = false
     const onSecurity = (e: CustomEvent): void => {
       const reason = e.detail?.reason
       const text = reason ? `认证失败：${reason}` : '认证失败，请检查密码'
       securityErrRef.current = text
       setMsg(text)
+      // 交给 App 统一弹出“重新输入密码”窗口并重连
+      if (!authFailedNotified) {
+        authFailedNotified = true
+        window.dispatchEvent(
+          new CustomEvent(VNC_AUTH_FAILED_EVENT, {
+            detail: { sessionId: tab.sessionId, message: text }
+          })
+        )
+      }
     }
 
     // 剪贴板状态（用于双向同步与防回环）
@@ -488,7 +525,7 @@ export default function VNCView({ tab }: Props) {
       }
       rfbRef.current = null
     }
-  }, [tab.sessionId, endpoint, tab.profile])
+  }, [tab.sessionId, endpoint])
 
   return (
     <div className="vnc-view">

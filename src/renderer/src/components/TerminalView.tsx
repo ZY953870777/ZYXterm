@@ -3,6 +3,7 @@ import { PromptSuggestion, uiAlert, uiConfirm, uiPrompt } from '../dialogs'
 import { Terminal } from 'xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import {
+  ConnectionProfile,
   ProtocolType,
   SerialMacroScript,
   SerialMacroStatus,
@@ -19,11 +20,17 @@ import QuickCommandBar, {
 } from './ssh/QuickCommandBar'
 import SerialMacroDialog from './SerialMacroDialog'
 import SerialMacroProgress from './SerialMacroProgress'
+import {
+  loadTerminalHighlightRules,
+  TERMINAL_HIGHLIGHT_CHANGED_EVENT,
+  TerminalHighlighter
+} from '../terminalHighlight'
 
 interface Props {
   sessionId: string
   protocol: ProtocolType
   status: string
+  profile: ConnectionProfile
 }
 
 const QUICK_KEY = 'zyxterm:quick-commands'
@@ -85,10 +92,13 @@ function loadQuickGroups(): QuickCommandGroup[] {
 }
 
 /** 基于 xterm.js 的终端视图。SSH 提供增强布局（文件树/历史/补全/快捷命令），串口为简洁终端 */
-export default function TerminalView({ sessionId, protocol, status }: Props) {
+export default function TerminalView({ sessionId, protocol, status, profile }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
+  const highlighterRef = useRef<TerminalHighlighter | null>(null)
   const isSsh = protocol === 'ssh'
+  // SSH 关键字高亮开关（undefined 视为开启）；规则本身全局共用
+  const highlightEnabled = isSsh && profile.ssh?.highlightEnabled !== false
 
   // 文件树浏览目录（独立于 SSH 目录；SSH cd 时同步重置，手动浏览不改变 SSH）
   const [cwd, setCwd] = useState<string | null>(null)
@@ -166,6 +176,8 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
     if (!container) return
 
     const term = new Terminal({
+      // 关键字高亮使用 marker/decoration 提案 API（未开启注册装饰会抛异常）
+      allowProposedApi: true,
       cursorBlink: true,
       cursorStyle: 'block',
       fontSize: 14,
@@ -200,6 +212,17 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
     term.loadAddon(fit)
     term.open(container)
     termRef.current = term
+
+    // SSH 输出关键字高亮（全局规则，仅正常 buffer；当前输入行不扫描）
+    let highlighter: TerminalHighlighter | null = null
+    const onHighlightRulesChanged = (): void => {
+      highlighter?.setRules(loadTerminalHighlightRules())
+    }
+    if (highlightEnabled) {
+      highlighter = new TerminalHighlighter(term)
+      highlighterRef.current = highlighter
+      window.addEventListener(TERMINAL_HIGHLIGHT_CHANGED_EVENT, onHighlightRulesChanged)
+    }
 
     // SSH：选中文本即复制到剪贴板
     term.onSelectionChange(() => {
@@ -259,9 +282,13 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
         return
       }
 
+      // 任何按键/粘贴都标记当前输入行，命令回显（含跨行）不会被高亮
+      highlighterRef.current?.markInputLine()
+
       // 回车：密码输入模式下只发送回车（不提交历史/补全，避免记录密码）
       if (data === '\r') {
         if (passwordModeRef) {
+          highlighterRef.current?.markInputLine()
           inputRef.current = ''
           window.api.terminalWrite(sid, data)
           return
@@ -277,6 +304,7 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
           setCompletionIdx(-1)
           return
         }
+        highlighterRef.current?.markInputLine()
         submitCurrentCommand()
         window.api.terminalWrite(sid, data)
         inputRef.current = ''
@@ -352,6 +380,15 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
       ro.disconnect()
       unsubData()
       onDataDisposable.dispose()
+      if (highlightEnabled) {
+        window.removeEventListener(
+          TERMINAL_HIGHLIGHT_CHANGED_EVENT,
+          onHighlightRulesChanged
+        )
+      }
+      highlighter?.dispose()
+      highlighter = null
+      highlighterRef.current = null
       term.dispose()
       termRef.current = null
     }
@@ -492,6 +529,7 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
       applyText(cmd)
       if (exec) {
         submitCommand(cmd)
+        highlighterRef.current?.markInputLine()
         window.api.terminalWrite(sessionIdRef.current, '\r')
       }
       setCompletion([])
@@ -778,6 +816,7 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
 
   const rerunCommand = useCallback(
     (cmd: string) => {
+      highlighterRef.current?.markInputLine()
       window.api.terminalWrite(sessionIdRef.current, cmd + '\r')
       submitCommand(cmd)
     },
@@ -788,6 +827,7 @@ export default function TerminalView({ sessionId, protocol, status }: Props) {
   const runQuick = useCallback(
     (cmd: string) => {
       // 直接发给 shell（回显一次），不再本地写入
+      highlighterRef.current?.markInputLine()
       window.api.terminalWrite(sessionIdRef.current, cmd + '\r')
       submitCommand(cmd)
     },

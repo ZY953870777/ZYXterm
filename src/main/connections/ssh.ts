@@ -64,6 +64,13 @@ function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`
 }
 
+/** ssh2 错误是否明确为认证/密码错误（无需自动重试，交由渲染层重新输入密码） */
+function isAuthError(err: Error): boolean {
+  return /authentication methods failed|authentication failed|permission denied|bad password|incorrect password|wrong password/i.test(
+    err.message
+  )
+}
+
 /** 解析 `ls -la` 输出（宽松，兼容不同 locale 的日期/列格式） */
 function parseLs(stdout: string): SshDirEntry[] {
   const entries: SshDirEntry[] = []
@@ -111,6 +118,8 @@ export class SSHSession implements BaseSession {
   private echoSeen = 0
   /** 联动自动化 RX 订阅者 */
   private dataListeners = new Set<(text: string) => void>()
+  /** 最近一次连接失败是否因认证/密码错误 */
+  private authFailed = false
 
   constructor(sessionId: string, profile: ConnectionProfile, send: SendFn) {
     this.sessionId = sessionId
@@ -128,12 +137,18 @@ export class SSHSession implements BaseSession {
     // 避免长时间停留在 connecting（界面一直闪烁）
     const maxAttempts = 3
     let lastErr: Error | null = null
+    this.authFailed = false
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         await this.tryConnect(cfg)
         return
       } catch (e) {
         lastErr = e as Error
+        // 认证失败重试没有意义：直接上报，让渲染层弹窗补充密码
+        if (isAuthError(lastErr)) {
+          this.authFailed = true
+          break
+        }
         if (attempt < maxAttempts - 1) {
           this.setStatus('connecting', `连接失败，正在重试（${attempt + 2}/${maxAttempts}）…`)
           await new Promise((r) => setTimeout(r, 800))
@@ -862,7 +877,8 @@ export class SSHSession implements BaseSession {
       name: this.profile.name,
       protocol: this.profile.protocol,
       status,
-      message
+      message,
+      authFailed: this.authFailed || undefined
     })
   }
 }

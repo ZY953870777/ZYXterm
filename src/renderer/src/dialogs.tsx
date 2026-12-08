@@ -19,8 +19,12 @@ interface DialogReq {
   id: number
   kind: 'alert' | 'confirm' | 'prompt'
   message: string
+  /** 弹窗标题（默认“提示”） */
+  title?: string
   danger?: boolean
   okText?: string
+  /** confirm/prompt 取消按钮文本（默认“取消”） */
+  cancelText?: string
   /** prompt：输入框占位文本 */
   placeholder?: string
   /** prompt：是否为密码输入（不回显） */
@@ -29,22 +33,36 @@ interface DialogReq {
   value?: string
   /** prompt：聚焦时是否全选默认文本 */
   selectAll?: boolean
+  /** prompt：输入框下方的可选复选框（如“保存密码”） */
+  checkboxLabel?: string
+  /** prompt：复选框默认是否勾选 */
+  checkboxDefault?: boolean
   /** prompt：输入时动态获取候选（用于远端路径提示） */
   suggest?: (input: string) => Promise<PromptSuggestion[]>
   /** prompt：确定时返回的输入值；alert/confirm 恒 true */
-  resolve: (ok: boolean | string) => void
+  resolve: (ok: boolean | string | CheckedPromptResult) => void
   prevFocus: HTMLElement | null
+}
+
+/** 带复选框的输入结果 */
+export interface CheckedPromptResult {
+  value: string
+  checked: boolean
 }
 
 interface ShowOpts {
   kind: 'alert' | 'confirm' | 'prompt'
   message: string
+  title?: string
   danger?: boolean
   okText?: string
+  cancelText?: string
   placeholder?: string
   password?: boolean
   value?: string
   selectAll?: boolean
+  checkboxLabel?: string
+  checkboxDefault?: boolean
   suggest?: (input: string) => Promise<PromptSuggestion[]>
 }
 
@@ -78,9 +96,11 @@ function ensureHost(): void {
 }
 
 /** 显示一个弹窗，返回用户是否“确定”（alert 恒 true；prompt 返回输入值或 false） */
-export function showDialog(opts: ShowOpts): Promise<boolean | string> {
+export function showDialog(
+  opts: ShowOpts
+): Promise<boolean | string | CheckedPromptResult> {
   ensureHost()
-  return new Promise<boolean | string>((resolve) => {
+  return new Promise<boolean | string | CheckedPromptResult>((resolve) => {
     const prevFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
     queue.push({ ...opts, id: ++dialogSeq, resolve, prevFocus })
@@ -97,13 +117,15 @@ export function uiAlert(message: string): Promise<void> {
 /** 确认框（确定/取消），返回是否确定 */
 export function uiConfirm(
   message: string,
-  opts?: { danger?: boolean; okText?: string }
+  opts?: { title?: string; danger?: boolean; okText?: string; cancelText?: string }
 ): Promise<boolean> {
   return showDialog({
     kind: 'confirm',
     message,
+    title: opts?.title,
     danger: opts?.danger,
-    okText: opts?.okText
+    okText: opts?.okText,
+    cancelText: opts?.cancelText
   }) as Promise<boolean>
 }
 
@@ -131,7 +153,34 @@ export function uiPrompt(
   }).then((v) => (typeof v === 'string' ? v : null))
 }
 
-function finish(ok: boolean | string): void {
+/** 密码输入框（含“保存密码”复选框）。取消/关闭返回 null。 */
+export function uiPasswordPrompt(
+  message: string,
+  opts?: {
+    okText?: string
+    placeholder?: string
+    saveLabel?: string
+    saveDefault?: boolean
+  }
+): Promise<{ password: string; save: boolean } | null> {
+  return showDialog({
+    kind: 'prompt',
+    message,
+    okText: opts?.okText,
+    placeholder: opts?.placeholder,
+    password: true,
+    selectAll: true,
+    checkboxLabel: opts?.saveLabel ?? '保存密码',
+    checkboxDefault: opts?.saveDefault ?? true
+  }).then((v) => {
+    if (v && typeof v === 'object') {
+      return { password: v.value, save: v.checked }
+    }
+    return null
+  })
+}
+
+function finish(ok: boolean | string | CheckedPromptResult): void {
   const done = current
   current = queue.shift() ?? null
   done?.resolve(ok)
@@ -152,6 +201,7 @@ function finish(ok: boolean | string): void {
 function Host() {
   const d = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
   const inputRef = useRef<HTMLInputElement>(null)
+  const checkboxRef = useRef<HTMLInputElement>(null)
   const suggestRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<number | null>(null)
   const seqRef = useRef(0)
@@ -217,7 +267,16 @@ function Host() {
     scheduleSuggest(el.value)
   }
   const finishInput = (): void => {
-    finish(d.kind === 'prompt' ? (inputRef.current?.value ?? '') : true)
+    if (d.kind !== 'prompt') {
+      finish(true)
+      return
+    }
+    const value = inputRef.current?.value ?? ''
+    if (d.checkboxLabel) {
+      finish({ value, checked: checkboxRef.current?.checked ?? false })
+    } else {
+      finish(value)
+    }
   }
   return (
     <div
@@ -228,7 +287,7 @@ function Host() {
     >
       <div className="dialog confirm-dialog">
         <div className="dialog-header">
-          <h2>{isConfirm ? '提示' : '提示'}</h2>
+          <h2>{d.title ?? '提示'}</h2>
           <button className="dialog-close" onClick={() => finish(false)}>
             ×
           </button>
@@ -274,6 +333,16 @@ function Host() {
                   }
                 }}
               />
+              {d.checkboxLabel && (
+                <label className="prompt-checkbox" key={`cb-${d.id}`}>
+                  <input
+                    ref={checkboxRef}
+                    type="checkbox"
+                    defaultChecked={d.checkboxDefault ?? false}
+                  />
+                  {d.checkboxLabel}
+                </label>
+              )}
               {d.suggest && suggestions.length > 0 && (
                 <div className="prompt-suggest" ref={suggestRef}>
                   {suggestions.map((s, i) => (
@@ -302,7 +371,7 @@ function Host() {
           <div className="confirm-actions">
             {d.kind !== 'alert' && (
               <button className="btn-cancel" onClick={() => finish(false)}>
-                取消
+                {d.cancelText ?? '取消'}
               </button>
             )}
             <button

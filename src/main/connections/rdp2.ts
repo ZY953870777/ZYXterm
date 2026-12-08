@@ -121,6 +121,8 @@ export class RDPSession2 implements BaseSession {
   /** 连接失败自动重试计数 */
   private retryAttempt = 0
   private retryTimer: NodeJS.Timeout | null = null
+  /** 最近一次连接失败是否因认证/密码错误 */
+  private authFailed = false
 
   constructor(sessionId: string, profile: ConnectionProfile, send: SendFn) {
     this.sessionId = sessionId
@@ -282,6 +284,7 @@ export class RDPSession2 implements BaseSession {
   /** fork worker 并建立连接（此时尺寸已确定） */
   private async startWorker(): Promise<void> {
     if (this.disposed || this.child) return
+    this.authFailed = false
     const cfg = this.profile.rdp
     if (!cfg) return
     // 与上一次登录保持最小间隔：RDS 在会话创建/注销未完成时再次登录会报
@@ -460,6 +463,7 @@ export class RDPSession2 implements BaseSession {
         else if (p === 'connected') {
           // 连接成功：清空重试状态
           this.retryAttempt = 0
+          this.authFailed = false
           if (this.retryTimer) {
             clearTimeout(this.retryTimer)
             this.retryTimer = null
@@ -480,8 +484,22 @@ export class RDPSession2 implements BaseSession {
               ? p
               : 'RDP 错误'
         const code = obj ? Number(obj.code) || 0 : 0
-        this.setStatus('error', message)
-        this.maybeScheduleRetry(message, code)
+        // ERRCONNECT_AUTHENTICATION_FAILED 或文本明确提示认证失败
+        this.authFailed =
+          code === 0x00020009 ||
+          /authentication failed|authentication failure|认证失败/i.test(message)
+        // 可自动重试的临时错误（服务端繁忙/传输抖动）不当作最终失败上报，
+        // 避免渲染层过早弹出“连接失败”，而主进程随后又自动重连成功。
+        const willRetry =
+          !this.authFailed &&
+          isRetryableConnectError(message, code) &&
+          this.retryAttempt < RETRY_DELAYS_MS.length
+        if (willRetry) {
+          this.maybeScheduleRetry(message, code)
+        } else {
+          this.retryAttempt = 0
+          this.setStatus('error', message)
+        }
         break
       }
       case 'frame': {
@@ -538,7 +556,8 @@ export class RDPSession2 implements BaseSession {
       name: this.profile.name,
       protocol: this.profile.protocol,
       status,
-      message
+      message,
+      authFailed: this.authFailed || undefined
     })
   }
 }

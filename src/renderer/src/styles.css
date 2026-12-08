@@ -1825,6 +1825,17 @@ button {
   border-color: var(--accent);
 }
 
+/* 只读字段（VNC 主机/端口由 Address 自动解析） */
+.form-field input[readonly] {
+  background: var(--bg-sidebar);
+  color: var(--text-dim);
+  cursor: default;
+}
+
+.form-field input[readonly]:focus {
+  border-color: var(--border);
+}
+
 .form-row {
   display: flex;
   gap: 12px;
@@ -1924,6 +1935,72 @@ button {
 .keymap-add:hover {
   color: var(--text);
   border-color: var(--accent);
+}
+
+/* ============ 终端关键字高亮配置 ============ */
+.highlight-dialog {
+  width: 520px;
+  max-width: calc(100vw - 40px);
+}
+
+.highlight-setting {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.highlight-setting label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.highlight-setting input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.highlight-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.highlight-rule-row input[type='checkbox'] {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.highlight-rule-row input[type='text'] {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 7px 9px;
+  outline: none;
+}
+
+.highlight-rule-row input[type='text']:focus {
+  border-color: var(--accent);
+}
+
+.highlight-rule-row input[type='color'] {
+  flex: none;
+  width: 40px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  cursor: pointer;
 }
 
 .file-pick {
@@ -2026,73 +2103,81 @@ button {
   background: transparent;
 }
 
-/* ============ 自动更新提示 ============ */
-.update-banner {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 1000;
-  max-width: 360px;
+/* ============ 标题栏更新按钮（悬停显示更新内容） ============ */
+.update-btn-wrap {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 16px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
-  font-size: 13px;
-  color: var(--text);
+  align-items: stretch;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
 }
 
-.update-banner .update-msg {
-  line-height: 1.4;
-}
-
-.update-banner .update-notes {
+.update-btn.win-btn {
+  width: auto;
+  padding: 0 10px;
+  gap: 4px;
   font-size: 12px;
-  color: var(--text-dim);
-  white-space: pre-wrap;
-  max-height: 120px;
-  overflow: auto;
+  white-space: nowrap;
 }
 
-.update-banner button {
-  align-self: flex-end;
-  padding: 5px 14px;
-  border: none;
-  border-radius: 6px;
-  background: var(--accent);
+.update-btn.available {
+  color: var(--accent);
+}
+
+.update-btn.available:hover {
   color: #fff;
-  cursor: pointer;
-  font-size: 12px;
+  background: var(--accent);
 }
 
-.update-banner button.ghost {
-  background: transparent;
-  color: var(--text-dim);
-  border: 1px solid var(--border);
+.update-btn.downloading {
+  color: var(--yellow);
+  cursor: default;
 }
 
-.update-banner.error .update-msg {
-  color: var(--red);
-}
-
-.update-banner.success .update-msg {
+.update-btn.downloaded {
   color: var(--green);
 }
 
-.update-progress {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--bg-sidebar);
-  overflow: hidden;
+.update-btn.downloaded:hover {
+  color: var(--bg);
+  background: var(--green);
 }
 
-.update-bar {
-  height: 100%;
-  background: var(--accent);
-  transition: width 0.2s;
+.update-tooltip {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 200;
+  width: 300px;
+  max-width: calc(100vw - 40px);
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.update-tooltip-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.update-tooltip-notes {
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow: auto;
+  line-height: 1.5;
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+
+.update-tooltip-hint {
+  color: var(--text-dim);
+  font-size: 11px;
 }
 
 /* ============ 自绘确认框（替代原生 window.confirm，避免夺焦后不归还） ============ */
@@ -2121,6 +2206,21 @@ button {
 }
 .prompt-input:focus {
   border-color: var(--accent);
+}
+/* 密码输入框下方的“保存密码”复选框 */
+.prompt-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -8px 0 16px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.prompt-checkbox input {
+  margin: 0;
+  accent-color: var(--accent);
 }
 /* 路径输入下拉候选 */
 .prompt-suggest {

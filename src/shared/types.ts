@@ -19,6 +19,8 @@ export interface SSHProfile {
   passphraseEnc?: boolean
   /** 连接成功后自动执行的命令（可选；交互 shell 中回车执行） */
   startupCommand?: string
+  /** SSH 终端输出关键字高亮（全局规则；undefined 视为开启） */
+  highlightEnabled?: boolean
 }
 
 export interface SerialProfile {
@@ -64,6 +66,12 @@ export interface VNCKeyMapping {
 export interface VNCProfile {
   host: string
   port: number
+  /**
+   * 用户输入的地址（ip:port），仅用于界面回显。
+   * port 为 59xx 时直接作为 TCP 端口；0-99 视为 VNC 显示号（TCP=5900+xx）；
+   * 其它值直接作为 TCP 端口。实际连接使用解析后的 host/port。
+   */
+  address?: string
   password: string
   /** 自定义按键映射列表（可增删任意条） */
   keyMappings?: VNCKeyMapping[]
@@ -167,6 +175,8 @@ export interface SessionInfo {
   protocol: ProtocolType
   status: ConnectionStatus
   message?: string
+  /** 失败原因是否明确为认证/密码错误（渲染层据此弹窗重新输入密码） */
+  authFailed?: boolean
   /** VNC / RDP 会话的 WebSocket 端点（连接成功后可用） */
   wsEndpoint?: string
 }

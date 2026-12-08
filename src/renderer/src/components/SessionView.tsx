@@ -11,9 +11,23 @@ interface Props {
 export default function SessionView({ tab }: Props) {
   switch (tab.protocol) {
     case 'ssh':
-      return <TerminalView sessionId={tab.sessionId} protocol={tab.protocol} status={tab.status} />
+      return (
+        <TerminalView
+          sessionId={tab.sessionId}
+          protocol={tab.protocol}
+          status={tab.status}
+          profile={tab.profile}
+        />
+      )
     case 'serial':
-      return <TerminalView sessionId={tab.sessionId} protocol={tab.protocol} status={tab.status} />
+      return (
+        <TerminalView
+          sessionId={tab.sessionId}
+          protocol={tab.protocol}
+          status={tab.status}
+          profile={tab.profile}
+        />
+      )
     case 'vnc':
       return <VNCView tab={tab} />
     case 'rdp':

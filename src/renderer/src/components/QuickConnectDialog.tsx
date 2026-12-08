@@ -153,18 +153,6 @@ export default function QuickConnectDialog({
               const meta = PROTOCOLS.find((p) => p.key === key)
               if (!meta) return null
               const list = shown.filter((p) => p.protocol === key)
-              if (list.length === 0 && !q && active === '__all__') {
-                return (
-                  <div key={key} className="quick-group">
-                    <div className="quick-group-title">
-                      <span className={`proto-badge ${key}`}>{meta.label}</span>
-                      <span className="col-desc">{meta.desc}</span>
-                    </div>
-                    <div className="col-empty">暂无配置</div>
-                  </div>
-                )
-              }
-              if (list.length === 0) return null
               return (
                 <div key={key} className="quick-group">
                   <div className="quick-group-title">
@@ -181,44 +169,48 @@ export default function QuickConnectDialog({
                       ＋ 新建
                     </button>
                   </div>
-                  {list.map((prof) => (
-                    <div
-                      key={prof.id}
-                      className="profile-item"
-                      onDoubleClick={() => {
-                        onOpen(prof)
-                        onClose()
-                      }}
-                      title={`${prof.name} · 双击连接`}
-                    >
-                      <span className="profile-name">
-                        {prof.name}
-                        <span className="profile-sub">{profileHost(prof)}</span>
-                      </span>
-                      <span className="profile-actions">
-                        <button
-                          className="icon-btn"
-                          title="编辑"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onEdit(prof)
-                          }}
-                        >
-                          ✎
-                        </button>
-                        <button
-                          className="icon-btn"
-                          title="删除"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onDelete(prof.id)
-                          }}
-                        >
-                          🗑
-                        </button>
-                      </span>
-                    </div>
-                  ))}
+                  {list.length === 0 ? (
+                    <div className="col-empty">{q ? '无匹配' : '暂无配置'}</div>
+                  ) : (
+                    list.map((prof) => (
+                      <div
+                        key={prof.id}
+                        className="profile-item"
+                        onDoubleClick={() => {
+                          onOpen(prof)
+                          onClose()
+                        }}
+                        title={`${prof.name} · 双击连接`}
+                      >
+                        <span className="profile-name">
+                          {prof.name}
+                          <span className="profile-sub">{profileHost(prof)}</span>
+                        </span>
+                        <span className="profile-actions">
+                          <button
+                            className="icon-btn"
+                            title="编辑"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onEdit(prof)
+                            }}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            className="icon-btn"
+                            title="删除"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onDelete(prof.id)
+                            }}
+                          >
+                            🗑
+                          </button>
+                        </span>
+                      </div>
+                    ))
+                  )}
                 </div>
               )
             })}

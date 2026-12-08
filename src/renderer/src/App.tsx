@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { uiAlert, uiConfirm, uiPrompt } from './dialogs'
+import {
+  askConnectionPassword,
+  canPromptPassword,
+  PROFILE_UPDATED_EVENT,
+  VNC_AUTH_FAILED_EVENT
+} from './connectionPassword'
 import { parseGlobalMacro } from './globalMacroParser'
 import GlobalMacroDialog from './components/GlobalMacroDialog'
 import GlobalMacroProgress from './components/GlobalMacroProgress'
@@ -21,7 +27,7 @@ import FullscreenView from './components/FullscreenView'
 import ConnectionGrid from './components/ConnectionGrid'
 import QuickConnectDialog from './components/QuickConnectDialog'
 import NewConnectionDialog from './components/NewConnectionDialog'
-import UpdateBanner from './components/UpdateBanner'
+import UpdateButton from './components/UpdateButton'
 
 /** 首页伪 tab id（固定 tab，不可拖拽/关闭） */
 export const HOME_ID = '__home__'
@@ -88,6 +94,13 @@ export default function App() {
   // 建 tab 时优先取这里的缓存，避免卡在 connecting
   const latestStatusRef = useRef<Map<string, SessionInfo>>(new Map())
 
+  /** 手动连接/重连后等待首次结果的会话（sessionId → 对应 tab），用于失败时弹窗 */
+  const connectWatchRef = useRef<Map<string, Tab>>(new Map())
+  /** 连接失败处理函数（在相关回调定义后赋值，避免闭包/依赖顺序问题） */
+  const failureHandlerRef = useRef<
+    (tab: Tab, problem: { message?: string; authFailed?: boolean }) => void
+  >(() => {})
+
   // 自定义标题栏：初始读取最大化状态 + 订阅主进程最大化/还原事件
   useEffect(() => {
     window.api.isMaximized().then(setMaximized)
@@ -101,30 +114,27 @@ export default function App() {
     return window.api.onFullScreen(setAppFullscreen)
   }, [])
 
-  // 初始化：加载配置、检测 RDP、订阅状态事件
+  // 初始化：加载配置、检测 RDP
   useEffect(() => {
     window.api.listProfiles().then(setProfiles)
     window.api
       .detectRdp()
       .then((r) => setRdpAvailable(r.available))
       .catch(() => setRdpAvailable(false))
+  }, [])
 
-    const unsub = window.api.onConnectionStatus((info: SessionInfo) => {
-      latestStatusRef.current.set(info.sessionId, info)
+  // 连接时补全/保存密码后，同步 profiles 与已打开 tab 的 profile（VNC 重连也会据此重建）
+  useEffect(() => {
+    const onProfileUpdated = (e: Event): void => {
+      const updated = (e as CustomEvent<ConnectionProfile>).detail
+      if (!updated) return
+      setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
       setTabs((prev) =>
-        prev.map((t) =>
-          t.sessionId === info.sessionId
-            ? {
-                ...t,
-                status: info.status,
-                message: info.message,
-                wsEndpoint: info.wsEndpoint ?? t.wsEndpoint
-              }
-            : t
-        )
+        prev.map((t) => (t.profile.id === updated.id ? { ...t, profile: updated } : t))
       )
-    })
-    return unsub
+    }
+    window.addEventListener(PROFILE_UPDATED_EVENT, onProfileUpdated)
+    return () => window.removeEventListener(PROFILE_UPDATED_EVENT, onProfileUpdated)
   }, [])
 
   // 多窗口：注册本窗口，监听从其他窗口移交的会话（分离/合并/初始化接管）
@@ -151,6 +161,17 @@ export default function App() {
   /** 建 tab 时读取状态缓存，避免覆盖比 IPC 快照更新的状态 */
   const cachedInfo = (sessionId: string): SessionInfo | undefined =>
     latestStatusRef.current.get(sessionId)
+
+  /** 手动连接/重连后登记监听：已失败则立即处理，连接中则等待状态事件 */
+  const trackConnectAttempt = useCallback((tab: Tab) => {
+    const early = cachedInfo(tab.sessionId)
+    if (early?.status === 'error') {
+      failureHandlerRef.current(tab, early)
+      return
+    }
+    if (early?.status && early.status !== 'connecting') return
+    connectWatchRef.current.set(tab.sessionId, tab)
+  }, [])
 
   /** 接管一个已存在（或新分离）的会话，不重新发起连接 */
   const adoptSession = useCallback(
@@ -180,6 +201,7 @@ export default function App() {
 
   /** 移动 tab 出本窗口（分离/合并），仅移除 UI，不关闭会话 */
   const moveTabOut = useCallback((sessionId: string) => {
+    connectWatchRef.current.delete(sessionId)
     setTabs((prev) => prev.filter((t) => t.sessionId !== sessionId))
     setActiveId((prev) => (prev === sessionId ? HOME_ID : prev))
   }, [])
@@ -219,7 +241,9 @@ export default function App() {
 
   const openProfile = useCallback(async (profile: ConnectionProfile) => {
     try {
-      const info = await window.api.createSession(profile)
+      const auth = await askConnectionPassword(profile)
+      if (!auth) return
+      const info = await window.api.createSession(auth.profile)
       const fresh = cachedInfo(info.sessionId) ?? info
       const tab: Tab = {
         sessionId: info.sessionId,
@@ -228,18 +252,20 @@ export default function App() {
         status: fresh.status,
         message: fresh.message,
         wsEndpoint: fresh.wsEndpoint ?? info.wsEndpoint,
-        profile
+        profile: auth.profile
       }
       setTabs((prev) => [...prev, tab])
       setActiveId(info.sessionId)
       // 新会话 pane 挂载后把焦点交给它（SSH 终端等可直接输入）
       focusActivePane()
+      trackConnectAttempt(tab)
     } catch (e) {
       void uiAlert(`连接失败: ${(e as Error).message}`)
     }
-  }, [focusActivePane])
+  }, [focusActivePane, trackConnectAttempt])
 
   const closeTab = useCallback(async (sessionId: string) => {
+    connectWatchRef.current.delete(sessionId)
     await window.api.closeSession(sessionId)
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.sessionId === sessionId)
@@ -252,23 +278,48 @@ export default function App() {
     })
   }, [])
 
-  /** 重新连接：关闭原会话并重新打开同一配置 */
+  /** 重新连接：关闭原会话并重新打开同一配置，新 tab 替换原 tab（保持位置） */
   const reconnectTab = useCallback(
-    async (tab: Tab) => {
-      await window.api.closeSession(tab.sessionId)
-      setTabs((prev) => prev.filter((t) => t.sessionId !== tab.sessionId))
-      setActiveId((prev) => (prev === tab.sessionId ? HOME_ID : prev))
-      await openProfile(tab.profile)
+    async (tab: Tab, profileOverride?: ConnectionProfile) => {
+      try {
+        const auth = await askConnectionPassword(profileOverride ?? tab.profile)
+        if (!auth) return
+        connectWatchRef.current.delete(tab.sessionId)
+        await window.api.closeSession(tab.sessionId)
+        const info = await window.api.createSession(auth.profile)
+        const fresh = cachedInfo(info.sessionId) ?? info
+        const nextTab: Tab = {
+          sessionId: info.sessionId,
+          name: info.name,
+          protocol: info.protocol,
+          status: fresh.status,
+          message: fresh.message,
+          wsEndpoint: fresh.wsEndpoint ?? info.wsEndpoint,
+          profile: auth.profile
+        }
+        // 原位替换（而非删除后追加），避免重连后 tab 跳到末尾
+        setTabs((prev) =>
+          prev.map((t) => (t.sessionId === tab.sessionId ? nextTab : t))
+        )
+        setActiveId(info.sessionId)
+        focusActivePane()
+        trackConnectAttempt(nextTab)
+      } catch (e) {
+        void uiAlert(`连接失败: ${(e as Error).message}`)
+      }
     },
-    [openProfile]
+    [focusActivePane, trackConnectAttempt]
   )
 
   /** 编辑保存后刷新当前 tab：关闭原会话，按新 profile 重连，替换原 tab（保留位置） */
   const refreshTab = useCallback(
     async (profile: ConnectionProfile, oldSessionId: string) => {
       try {
+        const auth = await askConnectionPassword(profile)
+        if (!auth) return
+        connectWatchRef.current.delete(oldSessionId)
         await window.api.closeSession(oldSessionId)
-        const info = await window.api.createSession(profile)
+        const info = await window.api.createSession(auth.profile)
         const fresh = cachedInfo(info.sessionId) ?? info
         const tab: Tab = {
           sessionId: info.sessionId,
@@ -277,17 +328,91 @@ export default function App() {
           status: fresh.status,
           message: fresh.message,
           wsEndpoint: fresh.wsEndpoint ?? info.wsEndpoint,
-          profile
+          profile: auth.profile
         }
         setTabs((prev) => prev.map((t) => (t.sessionId === oldSessionId ? tab : t)))
         setActiveId((prev) => (prev === oldSessionId ? info.sessionId : prev))
         focusActivePane()
+        trackConnectAttempt(tab)
       } catch (e) {
         void uiAlert(`连接失败: ${(e as Error).message}`)
       }
     },
-    [focusActivePane]
+    [focusActivePane, trackConnectAttempt]
   )
+
+  /** 连接失败处理：明确密码错误 → 重填密码；其它错误 → 弹窗“重连/关闭” */
+  const handleConnectFailure = useCallback(
+    async (tab: Tab, problem: { message?: string; authFailed?: boolean }) => {
+      const message = (problem.message ?? '').trim()
+      if (problem.authFailed && canPromptPassword(tab.profile)) {
+        const auth = await askConnectionPassword(tab.profile, {
+          force: true,
+          reason: '密码错误，请重新输入密码'
+        })
+        if (!auth) return
+        await reconnectTab(tab, auth.profile)
+        return
+      }
+      const retry = await uiConfirm(
+        message ? `连接失败（${tab.name}）：${message}` : `连接失败（${tab.name}）`,
+        {
+          title: '连接失败',
+          okText: '重连',
+          cancelText: '关闭'
+        }
+      )
+      if (retry) await reconnectTab(tab)
+      else await closeTab(tab.sessionId)
+    },
+    [reconnectTab, closeTab]
+  )
+  failureHandlerRef.current = handleConnectFailure
+
+  // 订阅连接状态：手动连接/重连后的首次错误触发弹窗（其它会话仅更新状态）
+  useEffect(() => {
+    const unsub = window.api.onConnectionStatus((info: SessionInfo) => {
+      latestStatusRef.current.set(info.sessionId, info)
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.sessionId === info.sessionId
+            ? {
+                ...t,
+                status: info.status,
+                message: info.message,
+                wsEndpoint: info.wsEndpoint ?? t.wsEndpoint
+              }
+            : t
+        )
+      )
+      if (info.status === 'connected') {
+        connectWatchRef.current.delete(info.sessionId)
+      } else if (info.status === 'error') {
+        const failed = connectWatchRef.current.get(info.sessionId)
+        if (failed) {
+          connectWatchRef.current.delete(info.sessionId)
+          failureHandlerRef.current(failed, info)
+        }
+      }
+    })
+    return unsub
+  }, [])
+
+  // VNC 认证失败由 noVNC 在渲染层检测：统一交给失败处理（重填密码并重连）
+  useEffect(() => {
+    const onVncAuthFailed = (e: Event): void => {
+      const d = (e as CustomEvent<{ sessionId?: string; message?: string }>).detail
+      if (!d?.sessionId) return
+      const tab =
+        tabsRef.current.find((t) => t.sessionId === d.sessionId) ??
+        connectWatchRef.current.get(d.sessionId)
+      if (!tab) return
+      connectWatchRef.current.delete(d.sessionId)
+      failureHandlerRef.current(tab, { authFailed: true, message: d.message })
+    }
+    window.addEventListener(VNC_AUTH_FAILED_EVENT, onVncAuthFailed)
+    return () => window.removeEventListener(VNC_AUTH_FAILED_EVENT, onVncAuthFailed)
+  }, [])
 
   /** 拖动 tab 左右换位置 */
   const reorderTab = useCallback((from: number, to: number) => {
@@ -631,6 +756,8 @@ export default function App() {
           onDetachTab={handleDetachTab}
           onAttachTab={handleAttachTab}
         />
+        {/* 检测到新版本时在联动自动化左侧显示更新按钮（悬停查看更新内容） */}
+        <UpdateButton />
         {/* 跨会话联动自动化入口：运行中点击打开进度页（含停止），否则打开配置框 */}
         <button
           className={`win-btn gm-window${gmStatus?.running ? ' running' : ''}`}
@@ -766,8 +893,6 @@ export default function App() {
           onClose={() => setGmRunOpen(false)}
         />
       )}
-
-      <UpdateBanner />
     </div>
   )
 }
