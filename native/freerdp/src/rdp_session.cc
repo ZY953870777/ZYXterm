@@ -408,7 +408,7 @@ static void release_modifier_keys(SessionData* data) {
 // 失败时自行清理（unregister/context_free/freerdp_free）并把错误码写入 out_code，
 // 返回 nullptr。
 static freerdp* attempt_connect(std::shared_ptr<SessionData> data, bool force_rdp,
-                                UINT32* out_code) {
+                                bool legacy_tls, UINT32* out_code) {
   const RdpConfig& cfg = data->cfg;
   if (out_code) *out_code = 0;
   emit(data.get(), "status", "connecting");
@@ -429,6 +429,15 @@ static freerdp* attempt_connect(std::shared_ptr<SessionData> data, bool force_rd
   freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, cfg.width);
   freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, cfg.height);
   freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, TRUE);
+
+  // FreeRDP 3 默认 TLS 最低 1.2 且 OpenSSL SECLEVEL=2，部分老服务器
+  // （仅支持 TLS 1.0/1.1 或 SHA1 等旧算法）会 TLS 握手失败。legacy_tls
+  // 仅在默认安全配置连接失败后启用，放宽到 TLS 1.0 + SECLEVEL=0。
+  if (legacy_tls) {
+    freerdp_settings_set_uint16(settings, FreeRDP_TLSMinVersion, 0x0301);
+    freerdp_settings_set_uint32(settings, FreeRDP_TlsSecLevel,
+                                FREERDP_TLS_SECLEVEL_0);
+  }
 
   // 默认使用自动安全层协商（NLA/TLS），与 Linux 行为一致
   // （注：3.23.0 曾强制 TLS 规避 Windows NLA 崩溃；升级 3.30.0 后崩溃已修复，
@@ -498,7 +507,16 @@ static freerdp* attempt_connect(std::shared_ptr<SessionData> data, bool force_rd
 static void worker_main(std::shared_ptr<SessionData> data) {
   // 首次按默认(auto)协商连接；绝大多数服务器（含 TLS/NLA）一次成功。
   UINT32 code = 0;
-  freerdp* instance = attempt_connect(data, false, &code);
+  freerdp* instance = attempt_connect(data, false, false, &code);
+
+  // TLS 握手失败（ERRCONNECT_TLS_CONNECT_FAILED = 0x00020008）：
+  // 老服务器仅支持 TLS 1.0/1.1 或旧加密套件，默认安全配置握手被拒；
+  // 用放宽 TLS 限制的全新连接重试。
+  bool legacyTls = false;
+  if (!instance && code == 0x00020008) {
+    legacyTls = true;
+    instance = attempt_connect(data, false, true, &code);
+  }
 
   // 自动回退：部分服务器仅允许旧式"RDP 标准安全(RC4)"（拒绝 TLS/NLA），
   // FreeRDP 在同一连接上的回退有缺陷（SSL_NOT_ALLOWED_BY_SERVER 后
@@ -506,7 +524,7 @@ static void worker_main(std::shared_ptr<SessionData> data) {
   // RDP 标准安全可成功。仅当首次失败确属传输层错误时才触发，避免掩盖
   // 认证失败等其它错误（例如凭据错误不会走到这里）。
   if (!instance && code == 0x0002000D) {
-    instance = attempt_connect(data, true, &code);
+    instance = attempt_connect(data, true, legacyTls, &code);
   }
   if (!instance) {
     std::string msg = "freerdp_connect 失败";
